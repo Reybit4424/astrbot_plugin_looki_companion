@@ -607,6 +607,7 @@ class LookiCompanionPlugin(Star):
         self.schedule_provider = LookiScheduleProvider(base_url, api_key, int(self.config.get("request_timeout_seconds", 20))) if api_key else None
         self.image_service = LookiImageService(self, data_dir)
         self._completed_task_notices: dict[str, dict[str, Any]] = {}
+        self._injected_task_reminders: set[tuple[str, str, str]] = set()
         self.intent = LookiIntentService(
             self.store,
             str(self.config.get("timezone") or "Asia/Shanghai"),
@@ -976,7 +977,7 @@ class LookiCompanionPlugin(Star):
 
     @filter.on_llm_request()
     async def add_task_reminder_context(self, event: AstrMessageEvent, req: ProviderRequest):
-        """让模型知道它最近一次主动提醒了什么，避免用户追问时丢失上下文。"""
+        """每条提醒只注入一次，让模型理解紧接着的追问，避免污染后续对话。"""
         if not bool(self.config.get("enable_task_reminders", False)) or not event.is_private_chat():
             return
         recipients = _config_ids(self.config.get("task_reminder_user_ids"))
@@ -1001,6 +1002,12 @@ class LookiCompanionPlugin(Star):
                 return
             if not reminder:
                 return
+            injected = getattr(self, "_injected_task_reminders", None)
+            if injected is None:
+                injected = self._injected_task_reminders = set()
+            reminder_key = (reminder_user, str(reminder["task_id"]), str(reminder["reminded_at"]))
+            if reminder_key in injected:
+                return
             source = str(reminder.get("journal_content") or "")[:4000]
             text = (
                 "[Bot 当前人格最近一次主动发出的任务提醒]\n"
@@ -1013,6 +1020,8 @@ class LookiCompanionPlugin(Star):
         part = TextPart(text=text)
         part.mark_as_temp()
         req.extra_user_content_parts.append(part)
+        if not completed:
+            injected.add(reminder_key)
 
     async def api_events(self):
         try:

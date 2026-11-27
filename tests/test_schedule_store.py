@@ -1744,6 +1744,20 @@ class TaskReminderContextTests(unittest.TestCase):
         self.assertIn("买牛奶", text)
         self.assertIn("上午发现牛奶快没了。", text)
 
+    def test_same_reminder_is_injected_only_once(self):
+        first = self.context_for()
+        second = self.context_for()
+        third = self.context_for()
+        self.assertEqual(len(first.extra_user_content_parts), 1)
+        self.assertEqual(second.extra_user_content_parts, [])
+        self.assertEqual(third.extra_user_content_parts, [])
+
+    def test_new_reminder_is_also_injected_only_once(self):
+        self.assertEqual(len(self.context_for().extra_user_content_parts), 1)
+        self.plugin.store.mark_tasks_reminded_for([self.task["id"]], self.session, "新的提醒")
+        self.assertIn("新的提醒", self.context_for().extra_user_content_parts[0].text)
+        self.assertEqual(self.context_for().extra_user_content_parts, [])
+
     def test_plain_sender_id_configuration_remains_supported(self):
         self.plugin.config["task_reminder_user_ids"] = ["1001"]
         self.plugin.store.mark_tasks_reminded_for([self.task["id"]], "1001", "记得带牛奶回家")
