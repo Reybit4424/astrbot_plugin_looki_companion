@@ -15,7 +15,7 @@ try:
 except ImportError:  # 测试可能以顶层模块方式导入
     from journal_service import task_key
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 13
 
 
 def _iso(value: str) -> str:
@@ -135,8 +135,38 @@ class ScheduleStore:
             CREATE INDEX IF NOT EXISTS idx_schedules_day ON schedules(day);
             CREATE INDEX IF NOT EXISTS idx_schedules_looki ON schedules(looki_id);
             CREATE INDEX IF NOT EXISTS idx_corrections_schedule ON schedule_corrections(schedule_id, created_at);
+            CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY, content TEXT NOT NULL, source_looki_id TEXT NOT NULL,
+                source_day TEXT NOT NULL, schedule_id TEXT NOT NULL, evidence TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('active','uncertain','superseded')),
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_memories_schedule ON memories(schedule_id);
+            CREATE TRIGGER IF NOT EXISTS memory_correction_added AFTER INSERT ON schedule_corrections
+            BEGIN
+                UPDATE memories SET status='superseded' WHERE schedule_id=NEW.schedule_id AND status!='superseded';
+            END;
+            CREATE TRIGGER IF NOT EXISTS memory_correction_changed AFTER UPDATE OF note ON schedule_corrections
+            WHEN OLD.note IS NOT NEW.note
+            BEGIN
+                UPDATE memories SET status='superseded' WHERE schedule_id=OLD.schedule_id AND status!='superseded';
+            END;
+            CREATE TRIGGER IF NOT EXISTS memory_correction_deleted AFTER DELETE ON schedule_corrections
+            BEGIN
+                UPDATE memories SET status='superseded' WHERE schedule_id=OLD.schedule_id AND status!='superseded';
+            END;
         """)
+        correction_columns = {r["name"] for r in self.db.execute("PRAGMA table_info(schedule_corrections)")}
+        if "updated_at" not in correction_columns:
+            self.db.execute("ALTER TABLE schedule_corrections ADD COLUMN updated_at TEXT")
+            self.db.execute("UPDATE schedule_corrections SET updated_at=?", (datetime.now(timezone.utc).isoformat(),))
         columns = {r["name"] for r in self.db.execute("PRAGMA table_info(schedules)")}
+        if "snapshot_verified_at" not in columns:
+            self.db.commit()
+            with self.db:
+                self.db.execute("BEGIN")
+                self.db.execute("ALTER TABLE schedules ADD COLUMN snapshot_verified_at TEXT")
+                self.db.execute("UPDATE schedules SET snapshot_verified_at=?", (datetime.now(timezone.utc).isoformat(),))
         if "description" not in columns:
             self.db.execute("ALTER TABLE schedules ADD COLUMN description TEXT NOT NULL DEFAULT ''")
         if "audio_summary" not in columns:
@@ -150,6 +180,17 @@ class ScheduleStore:
             self.db.execute("ALTER TABLE schedules ADD COLUMN remote_updated_at TEXT")
         if "remote_deleted" not in columns:
             self.db.execute("ALTER TABLE schedules ADD COLUMN remote_deleted INTEGER NOT NULL DEFAULT 0")
+        self.db.executescript("""
+            CREATE TRIGGER IF NOT EXISTS memory_schedule_changed AFTER UPDATE ON schedules
+            WHEN OLD.looki_id IS NOT NEW.looki_id OR OLD.day IS NOT NEW.day
+              OR OLD.start_at IS NOT NEW.start_at OR OLD.end_at IS NOT NEW.end_at
+              OR OLD.title IS NOT NEW.title OR OLD.description IS NOT NEW.description
+              OR OLD.audio_summary IS NOT NEW.audio_summary OR OLD.keywords IS NOT NEW.keywords
+              OR OLD.deleted IS NOT NEW.deleted OR OLD.remote_deleted IS NOT NEW.remote_deleted
+            BEGIN
+                UPDATE memories SET status='superseded' WHERE schedule_id=OLD.id AND status!='superseded';
+            END;
+        """)
         # schema v7：Looki AI 日志与由日志提取的任务。只加表，不改动既有日程数据。
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS looki_journals ("
@@ -195,6 +236,12 @@ class ScheduleStore:
         reminder_columns = {r["name"] for r in self.db.execute("PRAGMA table_info(task_reminders)")}
         if "message" not in reminder_columns:
             self.db.execute("ALTER TABLE task_reminders ADD COLUMN message TEXT NOT NULL DEFAULT ''")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS bot_diaries ("
+            "day TEXT PRIMARY KEY, content TEXT NOT NULL, source_start TEXT NOT NULL,"
+            "source_end TEXT NOT NULL, edited INTEGER NOT NULL DEFAULT 0,"
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.db.commit()
 
@@ -231,6 +278,123 @@ class ScheduleStore:
         item.pop("raw_json", None)
         return item
 
+    def memory_add(self, content: str, source_looki_id: str, source_day: str, evidence: str, status: str = "uncertain") -> str:
+        source_day = date.fromisoformat(source_day).isoformat()
+        if not isinstance(content, str) or not content.strip() or not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError("记忆内容和证据不能为空")
+        if not isinstance(source_looki_id, str) or not source_looki_id.strip() or status not in ("active", "uncertain"):
+            raise ValueError("记忆来源或状态无效")
+        content = content.strip()
+        with self.db:
+            self.db.execute("UPDATE memories SET status=status WHERE 0")
+            rows = self.db.execute(
+                "SELECT * FROM schedules WHERE looki_id=? AND day=? AND deleted=0 AND remote_deleted=0",
+                (source_looki_id, source_day),
+            ).fetchall()
+            if len(rows) != 1:
+                raise ValueError("记忆来源不存在或不唯一")
+            schedule = rows[0]
+            fields = [schedule["title"], schedule["description"], schedule["audio_summary"], *json.loads(schedule["keywords"])]
+            fields.extend(row["note"] for row in self.db.execute(
+                "SELECT note FROM schedule_corrections WHERE schedule_id=?", (schedule["id"],)
+            ))
+            if not any(isinstance(field, str) and evidence in field for field in fields):
+                raise ValueError("证据不属于来源文本或纠正原文")
+            existing = self.db.execute(
+                "SELECT id FROM memories WHERE content=? AND status!='superseded' ORDER BY created_at DESC LIMIT 1",
+                (content,),
+            ).fetchone()
+            if existing:
+                return existing["id"]
+            memory_id = str(uuid.uuid4())
+            self.db.execute(
+                "INSERT INTO memories VALUES (?,?,?,?,?,?,?,?)",
+                (memory_id, content, source_looki_id, source_day, schedule["id"], evidence, status,
+                 datetime.now(timezone.utc).isoformat()),
+            )
+            return memory_id
+
+    def memory_list(self, before_day: str, limit: int = 20) -> list[dict[str, Any]]:
+        before_day = date.fromisoformat(before_day).isoformat()
+        limit = max(0, int(limit))
+        rows = self.db.execute(
+            "SELECT m.id,m.content,m.source_looki_id,m.source_day,m.evidence,m.status,m.created_at "
+            "FROM memories m JOIN schedules s ON s.id=m.schedule_id "
+            "WHERE m.status IN ('active','uncertain') AND m.source_day<? AND s.deleted=0 AND s.remote_deleted=0 "
+            "AND s.looki_id=m.source_looki_id AND s.day=m.source_day "
+            "ORDER BY m.source_day DESC,m.created_at DESC,m.id LIMIT ?",
+            (before_day, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def memory_invalidate(self, memory_id: str) -> bool:
+        with self.db:
+            cursor = self.db.execute(
+                "UPDATE memories SET status='superseded' WHERE id=? AND status!='superseded'", (memory_id,)
+            )
+        return bool(cursor.rowcount)
+
+    def diary_get(self, day: str) -> dict[str, Any] | None:
+        day = date.fromisoformat(day).isoformat()
+        row = self.db.execute("SELECT * FROM bot_diaries WHERE day=?", (day,)).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["edited"] = bool(item["edited"])
+        return item
+
+    def diary_save(self, day: str, content: str, source_start: str, source_end: str, overwrite: bool = False, edited: bool = False) -> bool:
+        day = date.fromisoformat(day).isoformat()
+        start = date.fromisoformat(source_start).isoformat()
+        end = date.fromisoformat(source_end).isoformat()
+        if end < start or not isinstance(content, str) or not content.strip():
+            raise ValueError("日记内容或来源日期无效")
+        now = datetime.now(timezone.utc).isoformat()
+        conflict = ("DO UPDATE SET content=excluded.content, source_start=excluded.source_start, "
+                    "source_end=excluded.source_end, edited=excluded.edited, updated_at=excluded.updated_at"
+                    if overwrite else "DO NOTHING")
+        with self.db:
+            cursor = self.db.execute(
+                "INSERT INTO bot_diaries(day, content, source_start, source_end, edited, created_at, updated_at) "
+                f"VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(day) {conflict}",
+                (day, content, start, end, int(edited), now, now),
+            )
+        return bool(cursor.rowcount)
+
+    def diary_density(self, year: int, month: int) -> dict[str, int]:
+        if not 1 <= int(month) <= 12:
+            raise ValueError("月份无效")
+        start = date(int(year), int(month), 1)
+        end = date(start.year + (start.month == 12), start.month % 12 + 1, 1) - timedelta(days=1)
+        rows = self.db.execute(
+            "SELECT day, COUNT(*) AS c FROM bot_diaries WHERE day BETWEEN ? AND ? GROUP BY day",
+            (start.isoformat(), end.isoformat()),
+        ).fetchall()
+        return {row["day"]: row["c"] for row in rows}
+
+    def diary_search(self, start_day: str, end_day: str, query: str) -> list[dict[str, Any]]:
+        start = date.fromisoformat(start_day).isoformat()
+        end = date.fromisoformat(end_day).isoformat()
+        if end < start or not isinstance(query, str) or len(query) > 200:
+            raise ValueError("查询日期或参数无效")
+        keyword = _title_key(query)
+        results = []
+        for row in self.db.execute("SELECT * FROM bot_diaries WHERE day BETWEEN ? AND ? ORDER BY day DESC", (start, end)):
+            if keyword and keyword not in _title_key(row["content"]):
+                continue
+            item = dict(row)
+            item["edited"] = bool(item["edited"])
+            content = item["content"]
+            position = _title_key(content).find(keyword) if keyword else -1
+            start = max(0, position - 120) if position > 300 else 0
+            item["content"] = ("……" if start else "") + content[start:start + 500]
+            item["truncated"] = len(content) > 500
+            item["label"] = "生成内容"
+            results.append(item)
+            if len(results) == 10:
+                break
+        return results
+
     def query(self, start_day: str, end_day: str, query: str = "", limit: int = 50) -> list[dict[str, Any]]:
         start = date.fromisoformat(start_day)
         end = date.fromisoformat(end_day)
@@ -252,7 +416,7 @@ class ScheduleStore:
                     rows.append(row)
                     if len(rows) >= limit:
                         break
-        return self._with_corrections([self._row(r) for r in rows[:limit]])
+        return [{**self._row(r), "corrections": []} for r in rows[:limit]]
 
     def _with_corrections(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """给日程补上对话校正注记，保持既有返回值结构。"""
@@ -261,9 +425,9 @@ class ScheduleStore:
         if items:
             by_id = {item["id"]: item for item in items}
             placeholders = ",".join("?" for _ in by_id)
-            corrections = self.db.execute(f"SELECT id,schedule_id,note,created_at FROM schedule_corrections WHERE schedule_id IN ({placeholders}) ORDER BY created_at", tuple(by_id)).fetchall()
+            corrections = self.db.execute(f"SELECT id,schedule_id,note,created_at,updated_at FROM schedule_corrections WHERE schedule_id IN ({placeholders}) ORDER BY created_at", tuple(by_id)).fetchall()
             for correction in corrections:
-                by_id[correction["schedule_id"]]["corrections"].append({"id": correction["id"], "note": correction["note"], "created_at": correction["created_at"]})
+                by_id[correction["schedule_id"]]["corrections"].append({"id": correction["id"], "note": correction["note"], "created_at": correction["created_at"], "updated_at": correction["updated_at"]})
         return items
 
     def life_schedules(self, start_day: str, end_day: str) -> list[dict[str, Any]]:
@@ -294,12 +458,8 @@ class ScheduleStore:
         if not terms:
             raise ValueError("查询词无效")
         rows = self.db.execute("SELECT * FROM schedules WHERE deleted=0 AND looki_id IS NOT NULL AND looki_id != '' ORDER BY start_at DESC").fetchall()
-        correction_rows = self.db.execute("SELECT schedule_id,note FROM schedule_corrections ORDER BY created_at").fetchall()
-        corrections: dict[str, list[str]] = {}
-        for correction in correction_rows:
-            corrections.setdefault(correction["schedule_id"], []).append(correction["note"])
         for row in rows:
-            fields = [row["title"], row["description"], row["audio_summary"], *json.loads(row["keywords"]), *corrections.get(row["id"], [])]
+            fields = [row["title"], row["description"], row["audio_summary"], *json.loads(row["keywords"])]
             if terms in normalize(" ".join(fields)):
                 return self._row(row)
         return None
@@ -356,7 +516,9 @@ class ScheduleStore:
                         existing = self.db.execute("SELECT * FROM schedules WHERE id=?", (existing["id"],)).fetchone()
                 if existing is not None:
                     if not existing["user_edited"] and existing["source"] == "looki" and not existing["deleted"]:
-                        self.db.execute("UPDATE schedules SET day=?,start_at=?,end_at=?,title=?,description=?,audio_summary=?,keywords=?,media_types=?,capture_mode=?,raw_json=?,updated_at=? WHERE id=?", (normalized["date"], normalized["start"], normalized["end"], normalized["title"], description, audio, keywords, media_types, capture_mode, raw if store_raw else existing["raw_json"], now, existing["id"]))
+                        values = (normalized["date"], normalized["start"], normalized["end"], normalized["title"], description, audio, keywords, media_types, capture_mode)
+                        changed = values != tuple(existing[key] for key in ("day", "start_at", "end_at", "title", "description", "audio_summary", "keywords", "media_types", "capture_mode"))
+                        self.db.execute("UPDATE schedules SET day=?,start_at=?,end_at=?,title=?,description=?,audio_summary=?,keywords=?,media_types=?,capture_mode=?,raw_json=?,updated_at=? WHERE id=?", (*values, raw if store_raw else existing["raw_json"], now if changed else existing["updated_at"], existing["id"]))
                     continue
                 self.db.execute("INSERT INTO schedules (id,dedupe_key,looki_id,day,start_at,end_at,title,description,audio_summary,keywords,source,user_edited,deleted,raw_json,created_at,updated_at,media_types,capture_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?,?)", (str(uuid.uuid4()), dedupe, normalized.get("looki_id"), normalized["date"], normalized["start"], normalized["end"], normalized["title"], description, audio, keywords, "looki", raw, now, now, media_types, capture_mode))
                 inserted += 1
@@ -512,7 +674,7 @@ class ScheduleStore:
             schedule = self.db.execute("SELECT title,day FROM schedules WHERE id=? AND deleted=0", (item_id,)).fetchone()
             if not schedule:
                 raise ValueError("记录不存在或已删除")
-            self.db.execute("INSERT INTO schedule_corrections (id,schedule_id,note,created_at) VALUES (?,?,?,?)", (correction_id, item_id, note, now))
+            self.db.execute("INSERT INTO schedule_corrections (id,schedule_id,note,created_at,updated_at) VALUES (?,?,?,?,?)", (correction_id, item_id, note, now, now))
         return {"id": correction_id, "schedule_id": item_id, "note": note, "created_at": now, "title": schedule["title"], "date": schedule["day"]}
 
     def update_correction(self, correction_id: str, note: str) -> dict[str, str]:
@@ -520,13 +682,17 @@ class ScheduleStore:
         if not note or len(note) > 2000:
             raise ValueError("校正注记不能为空且不能超过 2000 字")
         with self.db:
-            cur = self.db.execute("UPDATE schedule_corrections SET note=? WHERE id=?", (note, correction_id))
+            cur = self.db.execute("UPDATE schedule_corrections SET note=?,updated_at=? WHERE id=?", (note, datetime.now(timezone.utc).isoformat(), correction_id))
             if not cur.rowcount:
                 raise ValueError("校正记录不存在")
         return {"id": correction_id, "note": note}
 
     def delete_correction(self, correction_id: str) -> None:
         with self.db:
+            self.db.execute(
+                "UPDATE schedules SET updated_at=? WHERE id=(SELECT schedule_id FROM schedule_corrections WHERE id=?)",
+                (datetime.now(timezone.utc).isoformat(), correction_id),
+            )
             cur = self.db.execute("DELETE FROM schedule_corrections WHERE id=?", (correction_id,))
             if not cur.rowcount:
                 raise ValueError("校正记录不存在")
@@ -568,7 +734,15 @@ class ScheduleStore:
                     str(item.get("recorded_at") or ""), match_state, schedule_id,
                     int(item.get("media_count") or 0), now,
                 )
-                existing = self.db.execute("SELECT id,user_edited FROM looki_journals WHERE id=?", (journal_id,)).fetchone()
+                existing = self.db.execute("SELECT * FROM looki_journals WHERE id=?", (journal_id,)).fetchone()
+                if existing is not None:
+                    keys = ("day", "type", "title", "description", "content", "recorded_at", "match_state", "schedule_id", "media_count")
+                    compared = values[:9]
+                    if existing["user_edited"]:
+                        keys = ("day", "type", "recorded_at", "match_state", "schedule_id", "media_count")
+                        compared = (day, str(item.get("type") or ""), str(item.get("recorded_at") or ""), match_state, schedule_id, int(item.get("media_count") or 0))
+                    if compared == tuple(existing[key] for key in keys):
+                        values = values[:-1] + (existing["updated_at"],)
                 if existing is None:
                     self.db.execute(
                         "INSERT INTO looki_journals (day,type,title,description,content,recorded_at,match_state,"
@@ -582,7 +756,7 @@ class ScheduleStore:
                         "media_count=?,updated_at=? WHERE id=?",
                         (
                             day, str(item.get("type") or ""), str(item.get("recorded_at") or ""),
-                            match_state, schedule_id, int(item.get("media_count") or 0), now, journal_id,
+                            match_state, schedule_id, int(item.get("media_count") or 0), values[-1], journal_id,
                         ),
                     )
                     saved += 1
@@ -921,7 +1095,7 @@ class ScheduleStore:
         params: list[Any] = [user]
         if today is not None:
             clauses.append("t.day >= ?")
-            params.append((today - timedelta(days=max(0, int(expire_days)))).isoformat())
+            params.append((today - timedelta(days=max(1, int(expire_days)) - 1)).isoformat())
         params.append(max(1, min(int(limit), 200)))
         rows = self.db.execute(
             "SELECT t.id,t.journal_id,t.day,t.schedule_id,t.body,t.section,t.done,t.done_day,t.reminded_at,"
@@ -986,7 +1160,7 @@ class ScheduleStore:
         return self._task_row(completed) if completed else None
 
     def clues(self, days: int = 7, max_items: int = 3, timezone: str = "Asia/Shanghai") -> list[str]:
-        """生成近期生活线索：已结束的真实活动优先，再用剩余名额放校正、晚间与关键词统计。"""
+        """生成近期生活线索：已结束的真实活动优先，再用剩余名额放晚间与关键词统计。"""
         zone = ZoneInfo(timezone)
         now = datetime.now(zone)
         end = now.date()
@@ -999,16 +1173,6 @@ class ScheduleStore:
             "WHERE day BETWEEN ? AND ? AND deleted=0",
             (start.isoformat(), end.isoformat()),
         ).fetchall()
-        correction_rows = self.db.execute(
-            "SELECT s.id AS schedule_id,s.day,s.title,c.note FROM schedule_corrections c "
-            "JOIN schedules s ON s.id=c.schedule_id WHERE s.day BETWEEN ? AND ? AND s.deleted=0 "
-            "ORDER BY c.created_at DESC",
-            (start.isoformat(), end.isoformat()),
-        ).fetchall()
-        latest_correction: dict[str, str] = {}
-        for row in correction_rows:
-            latest_correction.setdefault(row["schedule_id"], row["note"])
-
         # 只把已经结束的记录当作“发生过”，并按换算后的本地开始时间从近到远排序。
         ended: list[tuple[datetime, datetime, sqlite3.Row]] = []
         for row in rows:
@@ -1022,26 +1186,13 @@ class ScheduleStore:
         ended.sort(key=lambda entry: entry[0], reverse=True)
 
         result: list[str] = []
-        shown_corrections: set[str] = set()
         for local_start, local_end, row in ended[:limit]:
             source = "Looki 记录" if row["source"] == "looki" else "手工补录"
             line = f"{local_start:%Y-%m-%d} {local_start:%H:%M}-{local_end:%H:%M}《{row['title']}》[{source}]"
             excerpt = _clue_excerpt(row["description"])
             if excerpt:
                 line += f"：{excerpt}"
-            note = latest_correction.get(row["id"])
-            if note:
-                line += f"（对话校正：{_clue_excerpt(note, 60)}）"
-                shown_corrections.add(row["id"])
             result.append(line)
-        for row in correction_rows:
-            if len(result) >= limit:
-                break
-            if row["schedule_id"] in shown_corrections:
-                continue
-            if row["schedule_id"] not in {entry[2]["id"] for entry in ended}:
-                continue
-            result.append(f"{row['day']}《{row['title']}》对话校正：{row['note']}")
         ended_rows = [entry[2] for entry in ended]
         late_days = {row["day"] for row in ended_rows if datetime.fromisoformat(row["end_at"]).astimezone(zone).hour >= 22}
         if len(result) < limit and len(late_days) >= 3:

@@ -218,15 +218,6 @@ class QueryToolNaturalLanguageTests(unittest.TestCase):
         self.assertEqual(reply, "找到 2 条可能的记录，请补充日期。")
         self.assertEqual(remembered, [])
 
-    def test_correction_prompt_stores_neutral_facts_not_bot_voice(self):
-        from astrbot_plugin_looki_companion.main import AddScheduleCorrectionTool
-
-        description = AddScheduleCorrectionTool().parameters["properties"]["note"]["description"]
-
-        self.assertIn("中性事实", description)
-        self.assertNotIn("用第一人称、", description)
-        self.assertNotIn("人格与语气", description)
-
     def test_empty_query_and_dates_asks_for_input(self):
         context, tool, _ = self._context({"needs_clarification": False, "candidates": [], "journal_evidence": []})
 

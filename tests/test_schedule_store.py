@@ -8,7 +8,7 @@ import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -190,6 +190,124 @@ class ScheduleStoreTests(unittest.TestCase):
         }
         return {**value, **changes}
 
+    def test_memory_validation_deduplication_and_dates(self):
+        self.store.upsert_remote([self.item(description="喜欢喝咖啡", audio_summary="读了小说")])
+        memory_id = self.store.memory_add("喜欢咖啡", "remote-1", "2026-10-25", "喝咖啡")
+        self.assertEqual(memory_id, self.store.memory_add("喜欢咖啡", "remote-1", "2026-10-25", "咖啡", "active"))
+        self.assertEqual(self.store.memory_list("2026-10-25"), [])
+        self.assertEqual(self.store.memory_list("2026-10-24"), [])
+        rows = self.store.memory_list("2026-10-26")
+        self.assertEqual([(r["id"], r["status"], r["evidence"]) for r in rows], [(memory_id, "uncertain", "喝咖啡")])
+        self.assertEqual(self.store.memory_list("2026-10-26", 0), [])
+        for args in [("", "remote-1", "2026-10-25", "咖啡"),
+                     ("内容", "remote-1", "2026-10-25", ""),
+                     ("内容", "remote-1", "2026-10-25", "不存在"),
+                     ("内容", "remote-1", "2026-10-24", "咖啡"),
+                     ("内容", "missing", "2026-10-25", "咖啡"),
+                     ("内容", "remote-1", "2026-10-25", "咖啡", "superseded")]:
+            with self.assertRaises(ValueError):
+                self.store.memory_add(*args)
+        self.assertTrue(self.store.memory_invalidate(memory_id))
+        self.assertFalse(self.store.memory_invalidate(memory_id))
+        self.assertEqual(self.store.memory_list("2026-10-26"), [])
+
+    def test_memory_source_changes_corrections_and_persistence(self):
+        self.store.upsert_remote([self.item(description="喜欢咖啡")])
+        schedule_id = self.store.query("2026-10-25", "2026-10-25")[0]["id"]
+        first = self.store.memory_add("记忆一", "remote-1", "2026-10-25", "咖啡", "active")
+        self.store.upsert_remote([self.item(description="喜欢咖啡")])
+        self.assertEqual(self.store.memory_list("2026-10-26")[0]["id"], first)
+        correction = self.store.add_correction(schedule_id, "其实喜欢红茶")
+        self.assertEqual(self.store.memory_list("2026-10-26"), [])
+        second = self.store.memory_add("记忆二", "remote-1", "2026-10-25", "喜欢红茶")
+        self.store.close()
+        self.store = ScheduleStore(Path(self.temp.name) / "schedules.sqlite3")
+        self.assertEqual(self.store.memory_list("2026-10-26")[0]["id"], second)
+        self.store.update_correction(correction["id"], "其实喜欢绿茶")
+        self.assertEqual(self.store.memory_list("2026-10-26"), [])
+        self.store.memory_add("记忆三", "remote-1", "2026-10-25", "绿茶")
+        self.store.delete_correction(correction["id"])
+        self.assertEqual(self.store.memory_list("2026-10-26"), [])
+        self.store.memory_add("记忆四", "remote-1", "2026-10-25", "咖啡")
+        self.store.upsert_remote([self.item(description="喜欢咖啡和茶")])
+        self.assertEqual(self.store.memory_list("2026-10-26"), [])
+        self.store.memory_add("记忆五", "remote-1", "2026-10-25", "咖啡")
+        self.store.delete(schedule_id)
+        self.assertEqual(self.store.memory_list("2026-10-26"), [])
+        with self.assertRaises(ValueError):
+            self.store.memory_add("记忆六", "remote-1", "2026-10-25", "咖啡")
+
+    def test_deleting_correction_invalidates_historical_snapshot_and_related_memories(self):
+        from life_search_service import snapshot_before
+
+        self.store.upsert_remote([
+            self.item(description="喜欢咖啡"),
+            self.item(looki_id="remote-2", title="散步", description="喜欢散步", start="2026-10-25T19:00:00+08:00", end="2026-10-25T20:00:00+08:00"),
+        ])
+        rows = self.store.life_schedules("2026-10-25", "2026-10-25")
+        schedule_id = next(row["id"] for row in rows if row["looki_id"] == "remote-1")
+        correction = self.store.add_correction(schedule_id, "其实喜欢红茶")
+        affected = self.store.memory_add("喜欢红茶", "remote-1", "2026-10-25", "喜欢红茶")
+        unaffected = self.store.memory_add("喜欢散步", "remote-2", "2026-10-25", "喜欢散步")
+        with self.store.db:
+            self.store.db.execute("UPDATE schedules SET created_at=?,updated_at=?", ("2026-10-25T00:00:00+00:00", "2026-10-25T00:00:00+00:00"))
+            self.store.db.execute("UPDATE schedule_corrections SET created_at=?,updated_at=?", ("2026-10-25T00:00:00+00:00", "2026-10-25T00:00:00+00:00"))
+        cutoff = date.today()
+        before = {row["looki_id"]: row for row in self.store.life_schedules("2026-10-25", "2026-10-25")}
+        self.assertTrue(snapshot_before(before["remote-1"], cutoff, "Asia/Shanghai"))
+
+        self.store.delete_correction(correction["id"])
+
+        after = {row["looki_id"]: row for row in self.store.life_schedules("2026-10-25", "2026-10-25")}
+        self.assertFalse(snapshot_before(after["remote-1"], cutoff, "Asia/Shanghai"))
+        self.assertEqual(after["remote-1"]["corrections"], [])
+        self.assertEqual(after["remote-2"]["updated_at"], before["remote-2"]["updated_at"])
+        statuses = dict(self.store.db.execute("SELECT id,status FROM memories"))
+        self.assertEqual(statuses[affected], "superseded")
+        self.assertEqual(statuses[unaffected], "uncertain")
+        with self.assertRaises(ValueError):
+            self.store.delete_correction(correction["id"])
+        self.assertEqual(self.store.life_schedules("2026-10-25", "2026-10-25"), list(after.values()))
+
+    def test_diary_save_preserves_existing_until_explicit_overwrite(self):
+        day = "2026-11-20"
+        self.assertIsNone(self.store.diary_get(day))
+        self.assertTrue(self.store.diary_save(day, "原文", day, day))
+        original = self.store.diary_get(day)
+        self.assertFalse(self.store.diary_save(day, "自动更新", day, day))
+        self.assertEqual(self.store.diary_get(day), original)
+        self.assertTrue(self.store.diary_save(day, "人工编辑", day, day, overwrite=True, edited=True))
+        diary = self.store.diary_get(day)
+        self.assertEqual((diary["day"], diary["content"], diary["source_start"], diary["source_end"]),
+                         (day, "人工编辑", day, day))
+        self.assertTrue(diary["edited"])
+        self.assertEqual(diary["created_at"], original["created_at"])
+
+    def test_diary_density_returns_days_with_diaries(self):
+        self.store.diary_save("2026-11-02", "日记一", "2026-11-02", "2026-11-02")
+        self.store.diary_save("2026-11-20", "日记二", "2026-11-20", "2026-11-20")
+        self.assertEqual(self.store.diary_density(2026, 11), {"2026-11-02": 1, "2026-11-20": 1})
+        self.assertEqual(self.store.diary_density(2026, 10), {})
+        with self.assertRaises(ValueError):
+            self.store.diary_density(2026, 13)
+
+    def test_diary_search_limits_results_and_content(self):
+        for number in range(1, 13):
+            day = f"2026-11-{number:02d}"
+            self.store.diary_save(day, "咖啡" + "长" * 600, day, day)
+        rows = self.store.diary_search("2026-11-01", "2026-11-12", "咖啡")
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(rows[0]["day"], "2026-11-12")
+        self.assertTrue(all(len(row["content"]) == 500 and row["label"] == "生成内容" for row in rows))
+        self.assertEqual(len(self.store.diary_search("2026-11-01", "2026-11-02", "")), 2)
+        self.store.diary_save("2026-11-20", "开头" + "长" * 600 + "咖啡，还有牛奶", "2026-11-20", "2026-11-20")
+        excerpt = self.store.diary_search("2026-11-20", "2026-11-20", "咖啡")[0]
+        self.assertIn("咖啡，还有牛奶", excerpt["content"])
+        self.assertTrue(excerpt["truncated"])
+        self.assertEqual(self.store.diary_search("2026-11-01", "2026-11-12", "茶"), [])
+        with self.assertRaises(ValueError):
+            self.store.diary_search("2026-11-12", "2026-11-01", "咖啡")
+
     def test_remote_upsert_is_idempotent_and_user_edit_is_preserved(self):
         self.assertEqual(self.store.upsert_remote([self.item()]), 1)
         self.assertEqual(self.store.upsert_remote([self.item()]), 0)
@@ -284,7 +402,7 @@ class ScheduleStoreTests(unittest.TestCase):
         self.assertFalse(matched)
         self.assertEqual(len(items), 1)
 
-    def test_activity_lookup_matches_description_audio_and_corrections(self):
+    def test_activity_lookup_matches_description_audio_but_not_corrections(self):
         for index, field in enumerate(("description", "audio_summary", "correction")):
             with self.subTest(field=field):
                 # 每个子用例使用不同时段：删除过的记录不会因新 id 的同内容活动而复活
@@ -305,7 +423,10 @@ class ScheduleStoreTests(unittest.TestCase):
                     item[field] = "当时和朋友一起玩 Switch"
                     self.store.upsert_remote([item])
                 found = self.store.find_latest_looki_activity("sWiTcH")
-                self.assertEqual(found["looki_id"], f"activity-{field}")
+                if field == "correction":
+                    self.assertIsNone(found)
+                else:
+                    self.assertEqual(found["looki_id"], f"activity-{field}")
                 self.store.delete(record["id"])
 
     def test_activity_lookup_uses_latest_looki_record_only(self):
@@ -445,6 +566,79 @@ class ScheduleStoreTests(unittest.TestCase):
         finally:
             migrated.close()
 
+    def test_legacy_snapshot_migration_is_conservative_and_idempotent(self):
+        from life_search_service import snapshot_before
+
+        path = Path(self.temp.name) / "legacy_snapshot.sqlite3"
+        store = ScheduleStore(path)
+        store.upsert_remote([self.item(description="原始内容")])
+        with store.db:
+            store.db.execute("UPDATE schedules SET created_at=?,updated_at=?", ("2020-01-01T00:00:00+00:00", "2020-01-01T00:00:00+00:00"))
+            store.db.execute("ALTER TABLE schedules DROP COLUMN snapshot_verified_at")
+            store.db.execute("PRAGMA user_version=10")
+        original = dict(store.db.execute("SELECT * FROM schedules").fetchone())
+        store.close()
+
+        store = ScheduleStore(path)
+        try:
+            old = store.life_schedules("2026-10-25", "2026-10-25")[0]
+            marker = old["snapshot_verified_at"]
+            self.assertTrue(marker)
+            current = dict(store.db.execute("SELECT * FROM schedules").fetchone())
+            current.pop("snapshot_verified_at")
+            self.assertEqual(current, original)
+            migration_day = datetime.fromisoformat(marker).astimezone(ZoneInfo("Asia/Shanghai")).date()
+            self.assertFalse(snapshot_before(old, migration_day, "Asia/Shanghai"))
+            self.assertTrue(snapshot_before(old, migration_day + timedelta(days=1), "Asia/Shanghai"))
+            store.upsert_remote([self.item(looki_id="new", title="新记录", start="2026-10-25T12:00:00+08:00", end="2026-10-25T13:00:00+08:00")])
+            new_before = dict(store.db.execute("SELECT * FROM schedules WHERE looki_id='new'").fetchone())
+            self.assertIsNone(new_before["snapshot_verified_at"])
+        finally:
+            store.close()
+        store = ScheduleStore(path)
+        try:
+            self.assertEqual(store.db.execute("SELECT snapshot_verified_at FROM schedules WHERE looki_id='remote-1'").fetchone()[0], marker)
+            self.assertEqual(dict(store.db.execute("SELECT * FROM schedules WHERE looki_id='new'").fetchone()), new_before)
+        finally:
+            store.close()
+
+    def test_snapshot_migration_rolls_back_and_retries_after_interruption(self):
+        path = Path(self.temp.name) / "interrupted_snapshot.sqlite3"
+        store = ScheduleStore(path)
+        store.upsert_remote([self.item()])
+        with store.db:
+            store.db.execute("ALTER TABLE schedules DROP COLUMN snapshot_verified_at")
+            store.db.execute("PRAGMA user_version=10")
+            store.db.execute("CREATE TRIGGER interrupt_snapshot BEFORE UPDATE ON schedules BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+        original = dict(store.db.execute("SELECT * FROM schedules").fetchone())
+        store.close()
+
+        interrupted = ScheduleStore.__new__(ScheduleStore)
+        try:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "interrupted"):
+                interrupted.__init__(path)
+        finally:
+            interrupted.close()
+
+        db = sqlite3.connect(path)
+        try:
+            db.row_factory = sqlite3.Row
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(schedules)")}
+            self.assertNotIn("snapshot_verified_at", columns)
+            self.assertEqual(dict(db.execute("SELECT * FROM schedules").fetchone()), original)
+            db.execute("DROP TRIGGER interrupt_snapshot")
+            db.commit()
+        finally:
+            db.close()
+
+        store = ScheduleStore(path)
+        try:
+            row = dict(store.db.execute("SELECT * FROM schedules").fetchone())
+            self.assertTrue(row.pop("snapshot_verified_at"))
+            self.assertEqual(row, original)
+        finally:
+            store.close()
+
     def test_v7_database_preserves_evidence_and_business_data(self):
         """旧库升级保留媒体历史与业务数据，并补充提醒原文列"""
         path = Path(self.temp.name) / "v7.sqlite3"
@@ -576,7 +770,9 @@ class ScheduleStoreTests(unittest.TestCase):
         row = self.store.query("2026-10-25", "2026-10-25")[0]
         self.assertEqual(row["title"], "用户修改后的标题")
         self.assertTrue(row["user_edited"])
-        self.assertEqual([item["note"] for item in row["corrections"]], ["保留这条对话校正"])
+        self.assertEqual(row["corrections"], [])
+        legacy_row = self.store.life_schedules("2026-10-25", "2026-10-25")[0]
+        self.assertEqual([item["note"] for item in legacy_row["corrections"]], ["保留这条对话校正"])
         self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM schedules WHERE deleted=1 AND looki_id='deleted'").fetchone()[0], 1)
         self.assertEqual(self.store.meta()["initial_import_choice"], "skipped")
         self.assertEqual(self.store.meta()["last_success"], "2026-10-25T12:00:00+08:00")
@@ -605,7 +801,7 @@ class ScheduleStoreTests(unittest.TestCase):
         self.assertFalse(any("晚间回顾" in line for line in lines))
         self.assertFalse(any("记录里常见的事" in line for line in lines))
 
-    def test_manual_and_correction_clues_do_not_claim_hardware_origin(self):
+    def test_manual_clues_do_not_claim_hardware_origin_or_expose_corrections(self):
         now = datetime.now(ZoneInfo("Asia/Shanghai"))
         day = now.date().isoformat()
         item_id = self.store.save({
@@ -622,7 +818,7 @@ class ScheduleStoreTests(unittest.TestCase):
         text = "\n".join(lines)
 
         self.assertIn("[手工补录]", text)
-        self.assertIn("对话校正", text)
+        self.assertNotIn("同行的是同学", text)
         self.assertNotIn("[Looki 记录]", text)
 
     def test_clues_timezone_param_used(self):
@@ -648,12 +844,12 @@ class ScheduleStoreTests(unittest.TestCase):
         record = self.store.query("2026-10-25", "2026-10-25")[0]
         self.store.add_correction(record["id"], "实际地点是教室，不是宿舍")
         self.store.add_correction(record["id"], "当天上的是高等数学课")
-        row = self.store.query("2026-10-25", "2026-10-25")[0]
+        row = self.store.life_schedules("2026-10-25", "2026-10-25")[0]
         self.assertEqual(row["description"], "用户在宿舍")
         self.assertEqual(row["audio_summary"], "原始音频摘要")
         self.assertEqual([c["note"] for c in row["corrections"]], ["实际地点是教室，不是宿舍", "当天上的是高等数学课"])
         self.store.upsert_remote([self.item(description="远端描述", audio_summary="原始音频摘要")])
-        row = self.store.query("2026-10-25", "2026-10-25")[0]
+        row = self.store.life_schedules("2026-10-25", "2026-10-25")[0]
         self.assertEqual(len(row["corrections"]), 2)
         self.assertEqual(row["description"], "远端描述")
 
@@ -669,7 +865,7 @@ class ScheduleStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.add_correction(item_id, "已删除记录")
 
-    def test_clues_include_corrections(self):
+    def test_clues_exclude_corrections(self):
         from zoneinfo import ZoneInfo
         # 固定使用已结束的昨天，避免凌晨运行时把今天 09 点的活动误判成未来记录。
         day = (datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)).isoformat()
@@ -677,7 +873,8 @@ class ScheduleStoreTests(unittest.TestCase):
         item_id = self.store.query(day, day)[0]["id"]
         self.store.add_correction(item_id, "实际地点是教室，不是宿舍")
         clues = self.store.clues(7, 3, "Asia/Shanghai")
-        self.assertTrue(any("对话校正：实际地点是教室，不是宿舍" in clue for clue in clues))
+        self.assertTrue(clues)
+        self.assertFalse(any("实际地点是教室，不是宿舍" in clue for clue in clues))
 
     def test_clues_prioritize_recent_ended_activities(self):
         from zoneinfo import ZoneInfo
@@ -706,7 +903,7 @@ class ScheduleStoreTests(unittest.TestCase):
         })
         self.assertEqual(self.store.clues(7, 3, "Asia/Shanghai"), [])
 
-    def test_clues_show_latest_correction_inline(self):
+    def test_clues_exclude_all_corrections(self):
         from zoneinfo import ZoneInfo
         now = datetime.now(ZoneInfo("Asia/Shanghai"))
         start, end = now - timedelta(hours=2), now - timedelta(hours=1)
@@ -715,7 +912,7 @@ class ScheduleStoreTests(unittest.TestCase):
         self.store.add_correction(item_id, "第一次校正")
         self.store.add_correction(item_id, "第二次校正")
         activity = next(clue for clue in self.store.clues(7, 3, "Asia/Shanghai") if "《阅读》" in clue)
-        self.assertIn("第二次校正", activity)
+        self.assertNotIn("第二次校正", activity)
         self.assertNotIn("第一次校正", activity)
 
     def test_clues_respect_limit(self):
@@ -726,15 +923,11 @@ class ScheduleStoreTests(unittest.TestCase):
             self.store.upsert_remote([self.item(looki_id=f"limit-{offset}", date=start.date().isoformat(), start=start.isoformat(), end=end.isoformat())])
         self.assertEqual(len(self.store.clues(7, 2, "Asia/Shanghai")), 2)
 
-    def test_correction_tool_permissions_and_query_payload(self):
+    def test_query_payload_excludes_legacy_corrections(self):
         from types import SimpleNamespace
         from astrbot.core.agent.run_context import ContextWrapper
-        from astrbot_plugin_looki_companion.main import AddScheduleCorrectionTool, QueryScheduleTool
+        from astrbot_plugin_looki_companion.main import QueryScheduleTool
 
-        correction_tool = AddScheduleCorrectionTool()
-        self.assertIn("中性", correction_tool.description)
-        self.assertNotIn("第一人称口吻概括", correction_tool.description)
-        self.assertIn("不逐字照抄", correction_tool.description)
         self.store.upsert_remote([self.item(description="用户在宿舍")])
         plugin = SimpleNamespace(store=self.store, config={"allow_group_query": False})
         registry = SimpleNamespace(
@@ -745,16 +938,13 @@ class ScheduleStoreTests(unittest.TestCase):
             event = SimpleNamespace(is_admin=lambda: admin, is_private_chat=lambda: True)
             return ContextWrapper(context=SimpleNamespace(context=registry, event=event))
 
-        denied = asyncio.run(AddScheduleCorrectionTool().call(context(False), schedule_id="anything", note="不应写入"))
-        self.assertIn("只有 AstrBot 管理员", denied)
         record = self.store.query("2026-10-25", "2026-10-25")[0]
-        saved = asyncio.run(AddScheduleCorrectionTool().call(context(True), schedule_id=record["id"], note="实际地点是教室，不是宿舍"))
-        self.assertTrue(json.loads(saved)["saved"])
+        self.store.add_correction(record["id"], "实际地点是教室，不是宿舍")
         result = asyncio.run(QueryScheduleTool().call(context(False), start_date="2026-10-25", end_date="2026-10-25"))
         item = json.loads(result)["items"][0]
         self.assertEqual(item["id"], record["id"])
         self.assertEqual(item["description"], "用户在宿舍")
-        self.assertEqual([c["note"] for c in item["corrections"]], ["实际地点是教室，不是宿舍"])
+        self.assertNotIn("corrections", item)
 
     def test_date_range_keyword_uses_full_life_search(self):
         """带明确日期时，关键词也要命中描述等生活记录，而不是只查标题"""
@@ -989,6 +1179,14 @@ class TaskApiTests(unittest.TestCase):
         ):
             return asyncio.run(self.plugin.api_tasks())
 
+    def test_unscoped_query_hides_expired_pending_tasks_but_day_query_keeps_them(self):
+        result = self.call_tasks({"today": "2026-11-19"})
+        self.assertEqual(result["pending"], [])
+        self.assertEqual([task["id"] for task in result["expired"]], [self.task["id"]])
+
+        result = self.call_tasks({"start": "2026-10-25", "end": "2026-10-25", "today": "2026-11-19"})
+        self.assertEqual([task["id"] for task in result["pending"]], [self.task["id"]])
+
     def test_day_query_includes_completed_tasks_for_detail_view(self):
         self.plugin.store.set_task_done(self.task["id"], True, "2026-10-25")
 
@@ -1037,13 +1235,16 @@ class SchedulePageTaskTests(unittest.TestCase):
 
         self.assertIn('id="calGrid"', page)
         self.assertIn("async function loadCalendar()", page)
-        self.assertIn("Bot 纠正总结 · 以最新注记为准", page)
+        self.assertNotIn("Bot 纠正总结 · 以最新注记为准", page)
         self.assertIn('id="taskPanel"', page)
         self.assertIn("当天时间轴", page)
         self.assertIn('id="outline"', page)
         self.assertNotIn('id="dayTasks"', page)
         self.assertIn("Looki 日程", page)
-        self.assertIn("RHINE LAB", page)
+        self.assertIn("LOOKI", page)
+        self.assertNotIn("RHINE LAB", page)
+        self.assertIn("允许 Bot 提醒任务", page)
+        self.assertIn("今天、昨天、前天", page)
         self.assertIn("正式页莱茵生命 A 版主题", page)
 
     def test_settings_view_uses_grouped_workbench(self):
@@ -1076,7 +1277,7 @@ class SchedulePageTaskTests(unittest.TestCase):
             self.assertIn(key, page)
         self.assertIn('id="sec-reminder"', page)
 
-    def test_edge_toggles_stay_on_mobile_and_empty_corrections_hidden(self):
+    def test_edge_toggles_stay_on_mobile_and_corrections_are_hidden(self):
         page = (Path(__file__).parents[1] / "pages" / "schedule" / "index.html").read_text(encoding="utf-8")
 
         self.assertIn('id="edgeLeft"', page)
@@ -1084,7 +1285,7 @@ class SchedulePageTaskTests(unittest.TestCase):
         self.assertRegex(page, r"@media\(max-width:960px\)\{[\s\S]*?\.edge\{display:grid")
         self.assertIn("sideEdge.onclick=()=>setSide(!sideOpen)", page)
         self.assertIn("taskEdge.onclick=()=>setTask(!taskOpen)", page)
-        self.assertIn("if(item.corrections&&item.corrections.length)", page)
+        self.assertNotIn("item.corrections", page)
 
     def test_vendor_files_have_matching_checksums_and_upstream_licenses(self):
         root = Path(__file__).parents[1]
@@ -1211,6 +1412,13 @@ class JournalTaskEditTests(unittest.TestCase):
         self.store.restore_task(task["id"])
         self.assertEqual(len(self.store.tasks(self.DAY, self.DAY)), 1)
 
+    def test_pending_reminders_use_three_day_window(self):
+        self.store.upsert_journals([self._journal(content="- [ ] a\n")])
+        task = self.store.tasks(self.DAY, self.DAY)[0]
+        self.assertEqual(len(self.store.pending_task_reminders_for("u1", 10, date(2026, 10, 27), 3)), 1)
+        self.assertEqual(self.store.pending_task_reminders_for("u1", 10, date(2026, 10, 28), 3), [])
+        self.assertEqual(len(self.store.pending_task_reminders_for("u1", 10, date(2026, 10, 28), 4)), 1)
+
     def test_deleted_task_excluded_from_pending_and_reminders(self):
         self.store.upsert_journals([self._journal(content="- [ ] a\n")])
         task = self.store.tasks(self.DAY, self.DAY)[0]
@@ -1271,9 +1479,10 @@ class JournalTaskEditTests(unittest.TestCase):
         self.assertEqual(added["note"], "第一条")
         self.store.update_correction(added["id"], "修改后")
         row = self.store.query(self.DAY, self.DAY)[0]
-        self.assertEqual(row["corrections"][0]["note"], "修改后")
+        self.assertEqual(row["corrections"], [])
+        self.assertEqual(self.store.life_schedules(self.DAY, self.DAY)[0]["corrections"][0]["note"], "修改后")
         self.store.delete_correction(added["id"])
-        self.assertEqual(self.store.query(self.DAY, self.DAY)[0]["corrections"], [])
+        self.assertEqual(self.store.life_schedules(self.DAY, self.DAY)[0]["corrections"], [])
         with self.assertRaises(ValueError):
             self.store.update_correction(added["id"], "x")
         with self.assertRaises(ValueError):
@@ -1662,9 +1871,14 @@ class SyncReliabilityTests(unittest.TestCase):
         provider = SimpleNamespace(text_chat=AsyncMock(return_value=response))
         self.plugin.context = SimpleNamespace(
             get_using_provider=lambda: provider,
+            get_config=Mock(
+                return_value={"provider_settings": {"default_personality": "白希"}}
+            ),
             persona_manager=SimpleNamespace(
                 get_default_persona_v3=AsyncMock(return_value={"prompt": "默认人格"}),
-                resolve_selected_persona=AsyncMock(return_value={"prompt": "你是白希，说话温柔。"}),
+                resolve_selected_persona=AsyncMock(
+                    return_value=("白希", {"prompt": "你是白希，说话温柔。"}, None, True)
+                ),
             ),
         )
         result = asyncio.run(self.plugin._compose_task_reminder(pending, "default:FriendMessage:1001"))
@@ -1672,9 +1886,56 @@ class SyncReliabilityTests(unittest.TestCase):
         call = provider.text_chat.await_args.kwargs
         self.assertIn("你是白希，说话温柔。", call["system_prompt"])
         self.assertNotIn("默认人格", call["system_prompt"])
-        self.plugin.context.persona_manager.resolve_selected_persona.assert_awaited_once_with("default:FriendMessage:1001")
+        self.plugin.context.persona_manager.resolve_selected_persona.assert_awaited_once_with(
+            umo="default:FriendMessage:1001",
+            conversation_persona_id=None,
+            platform_name="default",
+            provider_settings={"default_personality": "白希"},
+        )
+        self.plugin.context.persona_manager.get_default_persona_v3.assert_not_awaited()
         self.assertIn("买牛奶", call["prompt"])
         self.assertIn("上午发现牛奶快没了。", call["prompt"])
+
+    def test_compose_reminder_falls_back_to_default_persona(self):
+        self.plugin.store.upsert_journals([self._task_journal()])
+        pending = self.plugin.store.pending_task_reminders_for("1001", 50)
+        provider = SimpleNamespace(
+            text_chat=AsyncMock(
+                return_value=SimpleNamespace(
+                    completion_text=json.dumps(
+                        {
+                            "selected_ids": [pending[0]["id"]],
+                            "message": "记得买牛奶",
+                        }
+                    )
+                )
+            )
+        )
+        manager = SimpleNamespace(
+            resolve_selected_persona=AsyncMock(
+                return_value=(None, None, None, False)
+            ),
+            get_default_persona_v3=AsyncMock(
+                return_value={"prompt": "默认人格"}
+            ),
+        )
+        self.plugin.context = SimpleNamespace(
+            get_using_provider=lambda: provider,
+            get_config=Mock(return_value={"provider_settings": {}}),
+            persona_manager=manager,
+        )
+
+        result = asyncio.run(
+            self.plugin._compose_task_reminder(
+                pending, "default:FriendMessage:1001"
+            )
+        )
+
+        self.assertEqual(result["message"], "记得买牛奶")
+        manager.get_default_persona_v3.assert_awaited_once_with(
+            "default:FriendMessage:1001"
+        )
+        self.assertIn("默认人格", provider.text_chat.await_args.kwargs["system_prompt"])
 
     def test_compose_reminder_returns_none_without_provider(self):
         self.plugin.store.upsert_journals([self._task_journal()])
@@ -2306,17 +2567,16 @@ class JournalStoreTests(unittest.TestCase):
         self.assertTrue(is_task_expired(day, date(2026, 11, 21), 3))
         self.assertFalse(is_task_expired(day, date(2026, 11, 20), 3))
 
-        # 页面查询不过滤过期任务
+        # 底层历史查询仍可查看，聚合接口负责排除过期任务；提醒只保留最近三天
         self.assertEqual([row["body"] for row in self.store.tasks(only_pending=True)], ["买牛奶"])
-        # 提醒查询按今天过滤：第 4 天起不再提醒
         self.assertEqual(self.store.pending_task_reminders(today=date(2026, 11, 21), expire_days=3), [])
         self.assertEqual(
-            [row["body"] for row in self.store.pending_task_reminders(today=date(2026, 11, 20), expire_days=3)],
+            [row["body"] for row in self.store.pending_task_reminders(today=date(2026, 11, 19), expire_days=3)],
             ["买牛奶"],
         )
         self.assertEqual(self.store.pending_task_reminders_for("1001", today=date(2026, 11, 21)), [])
         self.assertEqual(
-            [row["body"] for row in self.store.pending_task_reminders_for("1001", today=date(2026, 11, 20))],
+            [row["body"] for row in self.store.pending_task_reminders_for("1001", today=date(2026, 11, 19))],
             ["买牛奶"],
         )
 

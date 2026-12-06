@@ -74,6 +74,16 @@
     "description": "白名单群 ID，每行一个，也可用逗号分隔。群内所有成员都可查询日程并使用图片功能，不受群聊总开关限制。",
     "default": ""
   },
+  "enable_bot_diary": {
+    "type": "bool",
+    "description": "启用 Bot 日记生成和聊天检索；关闭后仍可在页面查看和编辑历史日记。",
+    "default": true
+  },
+  "enable_continuous_memory": {
+    "type": "bool",
+    "description": "启用 Bot 日记生成时的连续记忆召回和提取。",
+    "default": true
+  },
   "show_looki_journals": {
     "type": "bool",
     "description": "在时间轴中显示 Looki AI 日志与总结。只影响页面展示，不影响日志同步与任务状态。",
@@ -86,7 +96,7 @@
   },
   "task_expire_days": {
     "type": "int",
-    "description": "任务逾期天数：来源日期距今超过该天数的未完成任务不再提供给 AstrBot（提醒与检索均排除），但页面上仍可查看。默认 3 天。",
+    "description": "任务保留天数：任务聚合和提醒只包含从今天往前该天数内的任务，默认 3 天（今天、昨天、前天）；更早的任务标记过期并排除。",
     "default": 3
   },
   "enable_task_reminders": {
