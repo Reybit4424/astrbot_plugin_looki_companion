@@ -91,7 +91,7 @@
   },
   "enable_task_reminders": {
     "type": "bool",
-    "description": "开启后，Bot 会从新出现的未完成任务中筛选值得提醒的事项，并用默认人设的自然话术发送给下方配置的用户。",
+    "description": "开启后，Bot 会从新出现的未完成任务中筛选值得提醒的事项，并用接收会话人设的自然话术发送给下方配置的用户。",
     "default": false
   },
   "task_reminder_user_ids": {
@@ -106,12 +106,12 @@
   },
   "task_auto_delete_low_value": {
     "type": "bool",
-    "description": "自动软删除模型评估后未选中的低价值任务，不再提醒；已有提醒记录或本轮被任一接收人选中的任务不会删除。关闭后任务保留，并可在后续提醒中重新评估。",
+    "description": "仅在所有接收人均发送成功且一致判定该任务明确无价值时自动软删除，不再提醒；已有提醒记录或本轮被任一接收人选中的任务不会删除。关闭后任务保留，并可在后续提醒中重新评估。",
     "default": true
   },
   "task_completion_reply_enabled": {
     "type": "bool",
-    "description": "识别提醒接收人在私聊中回复的“完成了”“搞定了”等明确短句，将最近一次提醒且未完成的任务标为完成并同步到 Looki 面板；没有可完成任务时不拦截消息。",
+    "description": "识别提醒接收人在私聊中回复的“完成了”“搞定了”等明确短句，仅在有效提醒唯一且为最近一条，或引用原文唯一匹配时标为完成并同步到 Looki 面板；没有可完成任务时不拦截消息。",
     "default": true
   },
   "image_candidate_count": {

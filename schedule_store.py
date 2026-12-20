@@ -176,6 +176,11 @@ class ScheduleStore:
             "message TEXT NOT NULL DEFAULT '',"
             "PRIMARY KEY (task_id, user))"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS reminder_events ("
+            "session TEXT NOT NULL, kind TEXT NOT NULL, token TEXT NOT NULL,"
+            "PRIMARY KEY(session,kind,token))"
+        )
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_journals_day ON looki_journals(day)")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_journals_schedule ON looki_journals(schedule_id)")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_day ON looki_tasks(day)")
@@ -904,6 +909,11 @@ class ScheduleStore:
         with self.db:
             self.db.execute(f"UPDATE looki_tasks SET reminded_at=?,updated_at=? WHERE id IN ({placeholders})", (now, now, *task_ids))
 
+    @staticmethod
+    def _task_window(today: date, expire_days: int) -> tuple[str, str]:
+        start = today - timedelta(days=max(1, int(expire_days)) - 1)
+        return start.isoformat(), today.isoformat()
+
     def pending_task_reminders_for(
         self,
         user: str,
@@ -942,18 +952,37 @@ class ScheduleStore:
                     (task_id, user, now, str(message)),
                 )
 
-    def latest_task_reminder_for(self, user: str) -> dict[str, Any] | None:
-        """返回该接收人最近一条仍有上下文的未完成任务提醒。"""
-        row = self.db.execute(
-            "SELECT t.id AS task_id,t.day,t.body,t.section,r.reminded_at,r.message,"
-            "j.content AS journal_content FROM task_reminders r "
-            "JOIN looki_tasks t ON t.id=r.task_id "
+    def _active_reminders(self, user, today, expire_days, timezone, quote=None):
+        start, end = self._task_window(today, expire_days)
+        zone = ZoneInfo(timezone)
+        lower = datetime.fromisoformat(start).replace(tzinfo=zone)
+        upper = datetime.fromisoformat(end).replace(tzinfo=zone) + timedelta(days=1)
+        sql = (
+            "SELECT t.id AS task_id,t.day,t.body,r.reminded_at,r.message,substr(j.content,1,120) AS excerpt "
+            "FROM task_reminders r JOIN looki_tasks t ON t.id=r.task_id "
             "JOIN looki_journals j ON j.id=t.journal_id "
-            "WHERE r.user=? AND r.message<>'' AND t.done=0 AND t.deleted=0 "
-            "ORDER BY r.reminded_at DESC LIMIT 1",
-            (str(user),),
-        ).fetchone()
-        return dict(row) if row else None
+            "WHERE r.user=? AND trim(r.message, ?)<>'' AND t.done=0 AND t.deleted=0 "
+            "AND t.day BETWEEN ? AND ? AND julianday(r.reminded_at)>=julianday(?) "
+            "AND julianday(r.reminded_at)<julianday(?) AND " + _MATCHED_TASK_SCOPE.format(alias="t")
+        )
+        params = [user, " \t\r\n　", start, end, lower.isoformat(), upper.isoformat()]
+        if quote is not None:
+            sql += " AND r.message=?"
+            params.append(quote)
+        return self.db.execute(sql + " ORDER BY julianday(r.reminded_at) DESC,r.rowid DESC LIMIT 2", params).fetchall()
+
+    def reminder_context(self, user, session, today, expire_days, timezone, explicit, quote):
+        rows = self._active_reminders(user, today, expire_days, timezone, quote)
+        if not rows or (quote is not None and len(rows) != 1):
+            return None
+        row = rows[0]
+        if not explicit:
+            token = json.dumps([row['task_id'], row['reminded_at']])
+            with self.db:
+                if not self.db.execute("INSERT OR IGNORE INTO reminder_events VALUES (?, 'context', ?)",
+                                       (session, token)).rowcount:
+                    return None
+        return dict(row)
 
     def last_task_reminder_at_for(self, user: str) -> str | None:
         row = self.db.execute(
@@ -965,25 +994,34 @@ class ScheduleStore:
         """低价值任务可软删除，但不能误删已经提醒过其他接收人的任务。"""
         cursor = self.db.execute(
             "UPDATE looki_tasks SET deleted=1,updated_at=? "
-            "WHERE id=? AND deleted=0 AND NOT EXISTS "
+            "WHERE id=? AND done=0 AND deleted=0 AND NOT EXISTS "
             "(SELECT 1 FROM task_reminders WHERE task_id=?)",
             (datetime.now().astimezone().isoformat(), task_id, task_id),
         )
         self.db.commit()
         return cursor.rowcount > 0
 
-    def complete_latest_reminded_task(self, user: str, done_day: str | None = None) -> dict[str, Any] | None:
-        row = self.db.execute(
-            "SELECT t.id FROM looki_tasks t JOIN task_reminders r ON r.task_id=t.id "
-            "WHERE r.user=? AND t.done=0 AND t.deleted=0 "
-            "ORDER BY r.reminded_at DESC,r.rowid DESC LIMIT 1",
-            (user,),
-        ).fetchone()
-        if row is None:
+    def complete_latest_reminded_task(self, user, done_day, *, event_id, session=None, quote=None,
+                                      expire_days=3, timezone="Asia/Shanghai"):
+        if not event_id:
             return None
-        self.set_task_done(row["id"], True, done_day or date.today().isoformat())
-        completed = self.db.execute("SELECT * FROM looki_tasks WHERE id=?", (row["id"],)).fetchone()
-        return self._task_row(completed) if completed else None
+        with self.db:
+            # 先抢占事件并取得写锁，候选选择与完成写入共用事务。
+            if not self.db.execute("INSERT OR IGNORE INTO reminder_events VALUES (?, 'completion', ?)",
+                                   (session or user, event_id)).rowcount:
+                return None
+            rows = self._active_reminders(user, date.fromisoformat(done_day), expire_days, timezone, quote)
+            if len(rows) != 1:
+                return None
+            row = rows[0]
+            if quote is None and row['reminded_at'] != self.last_task_reminder_at_for(user):
+                return None
+            updated = self.db.execute(
+                "UPDATE looki_tasks SET done=1,done_day=?,updated_at=? WHERE id=? AND done=0 AND deleted=0",
+                (done_day, datetime.now().astimezone().isoformat(), row['task_id']),
+            )
+            if updated.rowcount:
+                return self._task_row(self.db.execute("SELECT * FROM looki_tasks WHERE id=?", (row['task_id'],)).fetchone())
 
     def clues(self, days: int = 7, max_items: int = 3, timezone: str = "Asia/Shanghai") -> list[str]:
         """生成近期生活线索：已结束的真实活动优先，再用剩余名额放校正、晚间与关键词统计。"""

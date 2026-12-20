@@ -8,7 +8,7 @@ import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -1112,8 +1112,8 @@ class SchedulePageTaskTests(unittest.TestCase):
         self.assertNotIn("yourname", metadata)
         self.assertNotIn("RabbitZheng4424", metadata + readme)
         self.assertIn("repo: https://github.com/Reybit4424/astrbot_plugin_looki_companion", metadata)
-        self.assertIn("version: 0.9.0", metadata)
-        self.assertIn('VERSION = "0.9.0"', (root / "main.py").read_text(encoding="utf-8"))
+        self.assertIn("version: 0.9.1", metadata)
+        self.assertIn('VERSION = "0.9.1"', (root / "main.py").read_text(encoding="utf-8"))
         self.assertNotIn("assets/aniclock", readme)
         import re
         for target in re.findall(r"\[[^]]*\]\(([^)]+)\)", readme):
@@ -1228,20 +1228,21 @@ class JournalTaskEditTests(unittest.TestCase):
         self.assertFalse(next(task for task in rows if task["id"] == reminded["id"])["deleted"])
         self.assertTrue(next(task for task in rows if task["id"] == unreminded["id"])["deleted"])
 
-    def test_completion_reply_completes_latest_unfinished_reminded_task(self):
+    def test_completion_requires_unique_valid_reference_and_event(self):
         self.store.upsert_journals([self._journal(content="- [ ] a\n- [ ] b\n")])
         first, latest = self.store.tasks(self.DAY, self.DAY)
-        self.store.mark_tasks_reminded_for([first["id"]], "u1")
-        self.store.mark_tasks_reminded_for([latest["id"]], "u1")
-        self.store.mark_tasks_reminded_for([first["id"]], "u2")
-
-        completed = self.store.complete_latest_reminded_task("u1", "2026-11-21")
-        self.assertEqual(completed["id"], latest["id"])
-        self.assertEqual(completed["done_day"], "2026-11-21")
-        self.assertTrue(completed["done"])
-        self.assertIsNone(self.store.complete_latest_reminded_task("u3"))
-        remaining = self.store.tasks(self.DAY, self.DAY, only_pending=True)
-        self.assertEqual([task["id"] for task in remaining], [first["id"]])
+        for task in (first, latest):
+            self.store.mark_tasks_reminded_for([task['id']], 'u', task['body'])
+        with self.store.db:
+            self.store.db.execute("UPDATE task_reminders SET reminded_at=?", (self.DAY + 'T12:00:00+08:00',))
+        def complete(event, quote=None):
+            return self.store.complete_latest_reminded_task('u', '2026-10-27', event_id=event, quote=quote)
+        self.assertIsNone(complete('1'))
+        self.assertIsNone(complete('2', '不存在'))
+        self.assertEqual(complete('3', latest['body'])['id'], latest['id'])
+        self.assertIsNone(complete('3'))
+        self.assertIsNone(complete('4', latest['body']))
+        self.assertEqual([t['id'] for t in self.store.tasks(self.DAY, self.DAY, only_pending=True)], [first['id']])
 
     def test_update_task_body_and_move(self):
         self.store.upsert_journals([self._journal(content="- [ ] a\n- [ ] b\n- [ ] c\n")])
@@ -1565,8 +1566,8 @@ class SyncReliabilityTests(unittest.TestCase):
         self.plugin.context.send_message.assert_not_awaited()
         self.assertEqual(len(self.plugin.store.pending_task_reminders_for("1001", 50)), 1)
 
-    def test_reminder_uses_model_message_and_deletes_unselected_task(self):
-        """提醒文本必须来自模型；未选中的低价值任务软删除，不写入提醒记录"""
+    def test_reminder_uses_model_message_and_defers_unselected_task(self):
+        """提醒文本必须来自模型；未选中任务保留，不写入提醒记录"""
         self.plugin.config.update({
             "enable_task_reminders": True,
             "task_reminder_user_ids": ["1001"],
@@ -1592,7 +1593,8 @@ class SyncReliabilityTests(unittest.TestCase):
         self.assertIsNotNone(rows[chosen["id"]]["reminded_at"])
         self.assertEqual(rows[chosen["id"]]["deleted"], 0)
         self.assertIsNone(rows[skipped["id"]]["reminded_at"])
-        self.assertEqual(rows[skipped["id"]]["deleted"], 1)
+        self.assertEqual(rows[skipped["id"]]["deleted"], 0)
+        self.assertEqual(self.plugin.store.pending_task_reminders_for("1001")[0]["id"], skipped["id"])
 
     def test_auto_delete_disabled_keeps_unselected_task_for_later_evaluation(self):
         self.plugin.config.update({
@@ -1627,7 +1629,7 @@ class SyncReliabilityTests(unittest.TestCase):
         asyncio.run(self.plugin._send_task_reminders())
         rows = self.plugin.store.tasks("2026-11-20", "2026-11-20", include_deleted=True)
         self.assertFalse(next(task for task in rows if task["id"] == chosen["id"])["deleted"])
-        self.assertTrue(next(task for task in rows if task["id"] == skipped["id"])["deleted"])
+        self.assertFalse(next(task for task in rows if task["id"] == skipped["id"])["deleted"])
 
     def test_reminder_skipped_without_marking_when_model_unavailable(self):
         """模型不可用：不发送、不标记，下次同步重试"""
@@ -1638,48 +1640,68 @@ class SyncReliabilityTests(unittest.TestCase):
         self.plugin.context.send_message.assert_not_awaited()
         self.assertEqual(len(self.plugin.store.pending_task_reminders_for("1001", 50)), 1)
 
-    def test_reminder_deletes_all_evaluated_when_model_rejects_all(self):
-        """模型认为都不值得提醒：不发送，并软删除本轮全部低价值任务"""
-        self.plugin.config.update({
-            "enable_task_reminders": True,
-            "task_reminder_user_ids": ["1001"],
-            "task_auto_delete_low_value": True,
-        })
-        self.plugin.store.upsert_journals([self._task_journal()])
-        self._compose_reminder({"selected_ids": [], "message": ""})
+    def test_delete_requires_explicit_consensus_and_delivery(self):
+        self.plugin.config.update(enable_task_reminders=True, task_reminder_user_ids=['1001','1002'], task_auto_delete_low_value=True)
+        self.plugin.store.upsert_journals([self._two_task_journal()])
+        a, b = self.plugin.store.pending_task_reminders_for('1001')
+        choice = {'selected_ids':[a['id']], 'message':'买牛奶', 'low_value_ids':[b['id']]}
+        for other in (None, {'selected_ids':[], 'message':''}, choice):
+            self.plugin._compose_task_reminder = AsyncMock(side_effect=[choice, other])
+            self.plugin.context.send_message = AsyncMock(side_effect=[True, False])
+            asyncio.run(self.plugin._send_task_reminders())
+            self.assertEqual(len(self.plugin.store.pending_task_reminders_for('1002')), 2)
+            with self.plugin.store.db:
+                self.plugin.store.db.execute('DELETE FROM task_reminders')
+        self._compose_reminder(choice)
+        self.plugin.context.send_message = AsyncMock(return_value=True)
         asyncio.run(self.plugin._send_task_reminders())
-        self.plugin.context.send_message.assert_not_awaited()
-        self.assertEqual(self.plugin.store.pending_task_reminders_for("1001", 50), [])
-        self.assertTrue(self.plugin.store.tasks("2026-11-20", "2026-11-20", include_deleted=True)[0]["deleted"])
+        self.assertEqual(self.plugin.store.pending_task_reminders_for('1002'), [])
 
-    def test_compose_reminder_uses_persona_and_parses_model_response(self):
-        """生成链路：人设进入 system prompt，任务与来源日志进入 prompt，模型输出被解析"""
+    def test_empty_choice_keeps_tasks(self):
+        self.plugin.config.update(enable_task_reminders=True, task_reminder_user_ids=['1001'])
+        self.plugin.store.upsert_journals([self._task_journal()])
+        self._compose_reminder({'selected_ids':[], 'message':''})
+        asyncio.run(self.plugin._send_task_reminders())
+        self.assertEqual(len(self.plugin.store.pending_task_reminders_for('1001')), 1)
+
+    def test_today_delivery_real_persona_contracts_and_retry(self):
+        session = 'default:FriendMessage:1001'
+        self.plugin.config.update(enable_task_reminders=True, task_reminder_user_ids=[session], task_expire_days=3)
         journal = self._task_journal()
-        journal["content"] = "上午发现牛奶快没了。\n今日建议\n- [ ] 买牛奶"
+        journal['day'] = datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
         self.plugin.store.upsert_journals([journal])
-        pending = self.plugin.store.pending_task_reminders_for("1001", 50)
-        response = SimpleNamespace(completion_text='{"selected_ids": ["%s"], "message": "记得买牛奶"}' % pending[0]["id"])
-        provider = SimpleNamespace(text_chat=AsyncMock(return_value=response))
-        self.plugin.context = SimpleNamespace(
-            get_using_provider=lambda: provider,
-            persona_manager=SimpleNamespace(
-                get_default_persona_v3=AsyncMock(return_value={"prompt": "默认人格"}),
-                resolve_selected_persona=AsyncMock(return_value={"prompt": "你是白希，说话温柔。"}),
-            ),
-        )
-        result = asyncio.run(self.plugin._compose_task_reminder(pending, "default:FriendMessage:1001"))
-        self.assertEqual(result, {"selected_ids": [pending[0]["id"]], "message": "记得买牛奶"})
-        call = provider.text_chat.await_args.kwargs
-        self.assertIn("你是白希，说话温柔。", call["system_prompt"])
-        self.assertNotIn("默认人格", call["system_prompt"])
-        self.plugin.context.persona_manager.resolve_selected_persona.assert_awaited_once_with("default:FriendMessage:1001")
-        self.assertIn("买牛奶", call["prompt"])
-        self.assertIn("上午发现牛奶快没了。", call["prompt"])
+        task, = self.plugin.store.pending_task_reminders_for(session)
+        response = SimpleNamespace(completion_text=json.dumps({'selected_ids':[task['id']], 'message':'买牛奶'}))
+        chat = AsyncMock(return_value=response)
+        async def modern(*, umo, platform_name):
+            self.assertEqual((umo, platform_name), (session, 'default'))
+            return '茕茕', {'prompt':'茕茕人格'}, False
+        async def legacy(*, umo, platform_name, conversation_persona_id, provider_settings=None):
+            self.assertEqual(provider_settings, {'default_personality':'茕茕'})
+            return None, None, None, False
+        manager = SimpleNamespace(resolve_selected_persona=legacy, get_default_persona_v3=AsyncMock(return_value={'prompt':'默认人格'}))
+        self.plugin.context = SimpleNamespace(persona_manager=manager, get_config=lambda umo: {'provider_settings':{'default_personality':'茕茕'}},
+            get_using_provider=Mock(return_value=SimpleNamespace(text_chat=chat)), send_message=AsyncMock(side_effect=[False, True]))
+        asyncio.run(self.plugin._send_task_reminders())
+        self.assertIsNone(self.plugin.store.last_task_reminder_at_for(session))
+        manager.get_default_persona_v3.assert_awaited_once_with(session)
+        self.assertIn('默认人格', chat.await_args.kwargs['system_prompt'])
+        self.assertIn('send', self.plugin.store.meta()['reminder_last_error'])
+        chat.reset_mock()
+        manager.resolve_selected_persona = modern
+        asyncio.run(self.plugin._send_task_reminders())
+        chat.assert_awaited_once()
+        self.plugin.context.get_using_provider.assert_called_with(umo=session)
+        self.assertIn('茕茕人格', chat.await_args.kwargs['system_prompt'])
+        self.assertIn('买牛奶', chat.await_args.kwargs['prompt'])
+        self.assertEqual(self.plugin.context.send_message.await_args.args[0], session)
+        self.assertEqual(self.plugin.store.db.execute('SELECT message FROM task_reminders').fetchall()[0][0], '买牛奶')
+        self.assertTrue(self.plugin.store.meta()['reminder_last_success'])
 
     def test_compose_reminder_returns_none_without_provider(self):
         self.plugin.store.upsert_journals([self._task_journal()])
         pending = self.plugin.store.pending_task_reminders_for("1001", 50)
-        self.plugin.context = SimpleNamespace(get_using_provider=lambda: None)
+        self.plugin.context = SimpleNamespace(get_using_provider=lambda umo=None: None)
         self.assertIsNone(asyncio.run(self.plugin._compose_task_reminder(pending)))
 
     def test_partial_sync_is_visible_and_not_marked_as_full_success(self):
@@ -1710,7 +1732,7 @@ class TaskReminderContextTests(unittest.TestCase):
         }
         self.plugin.store = ScheduleStore(Path(self.temp.name) / "schedules.sqlite3")
         self.plugin.store.upsert_journals([{
-            "id": "j-reminder-context", "day": "2026-11-20", "type": "DIARY",
+            "id": "j-reminder-context", "day": datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat(), "type": "DIARY",
             "content": "上午发现牛奶快没了。\n今日建议\n- [ ] 买牛奶", "recorded_at": "",
             "schedule_id": "looki:reminder-context-schedule",
             "tasks": [{"body": "买牛奶", "section": "今日建议", "source_line": "- [ ] 买牛奶"}],
@@ -1728,7 +1750,7 @@ class TaskReminderContextTests(unittest.TestCase):
         return SimpleNamespace(
             is_private_chat=lambda: private,
             get_sender_id=lambda: sender,
-            unified_msg_origin=origin or self.session,
+            unified_msg_origin=origin or self.session, message_str="这个任务",
         )
 
     def context_for(self, event=None):
@@ -1737,12 +1759,34 @@ class TaskReminderContextTests(unittest.TestCase):
         return req
 
     def test_recipient_private_chat_gets_actual_reminder_task_and_source(self):
-        req = self.context_for()
+        event = self.event()
+        event.message_str = "这个任务是什么意思？"
+        req = self.context_for(event)
         self.assertEqual(len(req.extra_user_content_parts), 1)
         text = req.extra_user_content_parts[0].text
         self.assertIn("牛奶快没了，记得买哦", text)
         self.assertIn("买牛奶", text)
         self.assertIn("上午发现牛奶快没了。", text)
+
+    def test_expired_reminder_context_respects_task_retention(self):
+        today = datetime.now(ZoneInfo('Asia/Shanghai')).date()
+        with self.plugin.store.db:
+            self.plugin.store.db.execute('UPDATE looki_tasks SET day=?', ((today - timedelta(days=3)).isoformat(),))
+        self.assertEqual(self.context_for().extra_user_content_parts, [])
+        self.plugin.config['task_expire_days'] = 4
+        self.assertEqual(len(self.context_for().extra_user_content_parts), 1)
+
+    def test_chat_restart_and_explicit_followup(self):
+        event = self.event()
+        for event.message_str in ('嗯', '上周有哪些任务'):
+            self.assertEqual(self.context_for(event).extra_user_content_parts, [])
+        self.assertEqual(len(self.context_for().extra_user_content_parts), 1)
+        self.plugin.store.close()
+        self.plugin.store = ScheduleStore(Path(self.temp.name) / 'schedules.sqlite3')
+        self.plugin._injected_task_reminders = set()
+        self.assertEqual(self.context_for().extra_user_content_parts, [])
+        event.message_str = '刚才提醒的任务是什么意思？'
+        self.assertEqual(len(self.context_for(event).extra_user_content_parts), 1)
 
     def test_same_reminder_is_injected_only_once(self):
         first = self.context_for()
@@ -1815,6 +1859,7 @@ class TaskCompletionReplyTests(unittest.TestCase):
     def setUp(self):
         from astrbot_plugin_looki_companion.main import LookiCompanionPlugin
 
+        self.today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
         self.temp = tempfile.TemporaryDirectory()
         self.plugin = LookiCompanionPlugin.__new__(LookiCompanionPlugin)
         self.plugin.config = {
@@ -1825,12 +1870,12 @@ class TaskCompletionReplyTests(unittest.TestCase):
         }
         self.plugin.store = ScheduleStore(Path(self.temp.name) / "schedules.sqlite3")
         self.plugin.store.upsert_journals([{
-            "id": "j-completion", "day": "2026-11-20", "type": "DIARY",
+            "id": "j-completion", "day": self.today, "type": "DIARY",
             "content": "今日建议\n- [ ] 买牛奶", "recorded_at": "",
             "schedule_id": "looki:completion-schedule",
             "tasks": [{"body": "买牛奶", "section": "今日建议", "source_line": "- [ ] 买牛奶"}],
         }])
-        self.task = self.plugin.store.tasks("2026-11-20", "2026-11-20")[0]
+        self.task = self.plugin.store.tasks(self.today, self.today)[0]
         self.plugin.store.mark_tasks_reminded_for([self.task["id"]], "1001", "记得买牛奶")
 
     def tearDown(self):
@@ -1840,7 +1885,7 @@ class TaskCompletionReplyTests(unittest.TestCase):
     def event(self, text, user_id="1001", private=True):
         event = SimpleNamespace(
             message_str=text,
-            stopped=False,
+            stopped=False, message_obj=SimpleNamespace(message_id="evt", message=[]),
             unified_msg_origin=f"default:FriendMessage:{user_id}",
         )
         event.get_sender_id = lambda: user_id
@@ -1863,7 +1908,7 @@ class TaskCompletionReplyTests(unittest.TestCase):
         results = self.reply(event)
         self.assertEqual(results, [])
         self.assertFalse(event.stopped)
-        completed = self.plugin.store.tasks("2026-11-20", "2026-11-20")
+        completed = self.plugin.store.tasks(self.today, self.today)
         self.assertTrue(completed[0]["done"])
         req = SimpleNamespace(extra_user_content_parts=[])
         asyncio.run(self.plugin.add_task_reminder_context(event, req))
@@ -1872,17 +1917,47 @@ class TaskCompletionReplyTests(unittest.TestCase):
         self.assertIn("买牛奶", text)
         self.assertIn("自然确认", text)
 
+    def test_invalid_confirmation_does_not_write_or_notify(self):
+        for age, message, text, user in [(3,'提醒','完成了','1001'), (0,'  ','完成了','1001'), (0,'提醒','还没完成','1001'), (0,'提醒','完成了','999')]:
+            with self.plugin.store.db:
+                self.plugin.store.db.execute('UPDATE looki_tasks SET day=?', ((date.fromisoformat(self.today)-timedelta(days=age)).isoformat(),))
+                self.plugin.store.db.execute('UPDATE task_reminders SET message=?', (message,))
+            event = self.event(text, user)
+            self.reply(event)
+            self.assertEqual(self.plugin.store.db.execute('SELECT sum(done) FROM looki_tasks').fetchone()[0], 0)
+            req = SimpleNamespace(extra_user_content_parts=[])
+            asyncio.run(self.plugin.add_task_reminder_context(event, req))
+            self.assertEqual(req.extra_user_content_parts, [])
+
+    def test_expiry_boundary_and_event_scoped_notice(self):
+        with self.plugin.store.db:
+            self.plugin.store.db.execute('UPDATE looki_tasks SET day=?', ((date.fromisoformat(self.today)-timedelta(days=3)).isoformat(),))
+        self.plugin.config['task_expire_days'] = 4
+        self.reply(self.event('完成了'))
+        self.assertEqual(self.plugin.store.db.execute('SELECT sum(done) FROM looki_tasks').fetchone()[0], 1)
+        req = SimpleNamespace(extra_user_content_parts=[])
+        asyncio.run(self.plugin.add_task_reminder_context(self.event('你好'), req))
+        self.assertEqual(req.extra_user_content_parts, [])
+
+    def test_unrelated_quote_never_falls_back(self):
+        from astrbot.core.message.components import Reply
+        event = self.event('完成了')
+        event.get_self_id = lambda: '99'
+        event.message_obj.message = [Reply(id='other', sender_id='99', message_str='旧消息')]
+        self.reply(event)
+        self.assertEqual(self.plugin.store.db.execute('SELECT sum(done) FROM looki_tasks').fetchone()[0], 0)
+
     def test_normal_chat_is_not_intercepted(self):
         event = self.event("今天吃什么")
         results = self.reply(event)
         self.assertEqual(results, [])
         self.assertFalse(event.stopped)
-        self.assertEqual(len(self.plugin.store.tasks("2026-11-20", "2026-11-20")), 1)
+        self.assertEqual(len(self.plugin.store.tasks(self.today, self.today)), 1)
 
     def test_group_chat_does_not_complete_private_reminder(self):
         event = self.event("完成了", private=False)
         self.assertEqual(self.reply(event), [])
-        self.assertFalse(self.plugin.store.tasks("2026-11-20", "2026-11-20")[0]["done"])
+        self.assertFalse(self.plugin.store.tasks(self.today, self.today)[0]["done"])
 
     def test_full_umo_recipient_can_complete_task(self):
         session = "default:FriendMessage:1002"
@@ -1891,21 +1966,21 @@ class TaskCompletionReplyTests(unittest.TestCase):
         event = self.event("完成了", "1002")
 
         self.assertEqual(self.reply(event), [])
-        self.assertTrue(self.plugin.store.tasks("2026-11-20", "2026-11-20")[0]["done"])
+        self.assertTrue(self.plugin.store.tasks(self.today, self.today)[0]["done"])
 
     def test_completion_phrase_without_reminder_does_not_intercept(self):
         event = self.event("完成了", "1002")
         results = self.reply(event)
         self.assertEqual(results, [])
         self.assertFalse(event.stopped)
-        self.assertEqual(len(self.plugin.store.tasks("2026-11-20", "2026-11-20")), 1)
+        self.assertEqual(len(self.plugin.store.tasks(self.today, self.today)), 1)
 
     def test_completion_reply_can_be_disabled(self):
         self.plugin.config["task_completion_reply_enabled"] = False
         event = self.event("完成了")
         self.assertEqual(self.reply(event), [])
         self.assertFalse(event.stopped)
-        self.assertEqual(len(self.plugin.store.tasks("2026-11-20", "2026-11-20")), 1)
+        self.assertEqual(len(self.plugin.store.tasks(self.today, self.today)), 1)
 
 
 class TaskCompletionMessageTests(unittest.TestCase):
