@@ -193,6 +193,19 @@ def _clarify(candidates: list[dict[str, Any]], prefix: str = "找到多个可能
     return f"{prefix}：" + "、".join(parts) + "。你指的是哪一个？"
 
 
+def snapshot_before(item: dict[str, Any], cutoff: date, timezone: str) -> bool:
+    def before(value: Any) -> bool:
+        try:
+            stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return stamp.tzinfo is not None and stamp.astimezone(ZoneInfo(timezone)).date() < cutoff
+        except (TypeError, ValueError):
+            return False
+
+    return (before(item.get("created_at")) and before(item.get("updated_at"))
+            and (item.get("snapshot_verified_at") is None or before(item["snapshot_verified_at"]))
+            and all(before(c.get("updated_at")) and before(c.get("created_at")) for c in item.get("corrections") or []))
+
+
 class LifeSearchService:
     """跨日程、日志、媒体与任务的统一只读检索层；只返回证据与候选，不发送任何消息。"""
 
@@ -201,6 +214,34 @@ class LifeSearchService:
         self.timezone = timezone
         self.window_days = max(30, int(window_days))
         self.task_expire_days = max(0, int(task_expire_days))
+
+    def diary_history(self, query: str, before_day: str) -> list[dict[str, str]]:
+        terms = extract_terms(query)
+        if not terms:
+            return []
+        end = date.fromisoformat(before_day) - timedelta(days=1)
+        start = end - timedelta(days=min(self.window_days, 3659))
+        schedules = self.store.life_schedules(start.isoformat(), end.isoformat())
+        cutoff = date.fromisoformat(before_day)
+        valid = {item["id"]: item for item in schedules if not item.get("remote_deleted") and snapshot_before(item, cutoff, self.timezone)}
+        evidence = []
+        for item in valid.values():
+            fields = [item.get("title"), item.get("description"), item.get("audio_summary"), *(item.get("keywords") or [])]
+            text = " | ".join(str(field) for field in fields if field)
+            if any(term in normalize(text) for term in terms):
+                evidence.append({"day": item["date"], "source": "日程", "text": text[:180]})
+        cursor = start
+        while cursor <= end:
+            chunk_end = min(cursor + timedelta(days=365), end)
+            for journal in self.store.journals(cursor.isoformat(), chunk_end.isoformat(), today=end, expire_days=self.task_expire_days):
+                if journal.get("schedule_id") not in valid or not snapshot_before(journal, cutoff, self.timezone):
+                    continue
+                text = " | ".join(str(journal.get(key) or "") for key in ("title", "description", "content"))
+                if any(term in normalize(text) for term in terms):
+                    evidence.append({"day": journal["day"], "source": "Looki日志", "text": text[:180]})
+            cursor = chunk_end + timedelta(days=1)
+        evidence.sort(key=lambda row: row["day"], reverse=True)
+        return evidence[:8]
 
     def search(
         self,
@@ -262,7 +303,6 @@ class LifeSearchService:
             cursor = chunk_end + timedelta(days=1)
 
         by_schedule: dict[str, list[dict[str, Any]]] = {}
-        by_day: dict[str, list[dict[str, Any]]] = {}
         matched_journals: list[dict[str, Any]] = []
         for journal in journals:
             fields = _journal_fields(journal, 1.0)
@@ -271,8 +311,6 @@ class LifeSearchService:
                 matched_journals.append({**journal, "_score": score, "_fields": matched})
             if journal.get("schedule_id"):
                 by_schedule.setdefault(journal["schedule_id"], []).append(journal)
-            else:
-                by_day.setdefault(journal["day"], []).append(journal)
 
         candidates: list[dict[str, Any]] = []
         for item in schedules:
@@ -281,12 +319,9 @@ class LifeSearchService:
                 ("keywords", 2.5, normalize(" ".join(item.get("keywords") or []))),
                 ("description", 2.0, normalize(item.get("description"))),
                 ("audio_summary", 2.0, normalize(item.get("audio_summary"))),
-                ("corrections", 2.5, normalize(" ".join(str(c.get("note") or "") for c in item.get("corrections") or []))),
             ]
             for journal in by_schedule.get(item["id"], []):
                 fields.extend(_journal_fields(journal, 1.0))
-            for journal in by_day.get(item["date"], []):
-                fields.extend(_journal_fields(journal, 0.6))
             if terms:
                 score, matched_fields = _score(terms, fields)
                 if score <= 0:
@@ -312,7 +347,7 @@ class LifeSearchService:
                 "has_photos": False,
                 "is_looki": bool(item.get("looki_id")),
                 "_media_types": list(item.get("media_types") or []),
-                "_journal_ids": [journal["id"] for journal in by_schedule.get(item["id"], []) + by_day.get(item["date"], [])],
+                "_journal_ids": [journal["id"] for journal in by_schedule.get(item["id"], [])],
             })
 
         candidates.sort(key=lambda entry: (entry["coverage"], entry["score"], entry["day"], entry["start_at"]), reverse=True)

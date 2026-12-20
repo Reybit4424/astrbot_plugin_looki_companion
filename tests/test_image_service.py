@@ -88,7 +88,7 @@ class ImageToolGuidanceTests(unittest.TestCase):
         req = SimpleNamespace(extra_user_content_parts=[])
         asyncio.run(LookiCompanionPlugin.add_schedule_clues(plugin, current_event, req))
         text = "\n".join(part.text for part in req.extra_user_content_parts)
-        self.assertIn("是用户本人的真实经历", text)
+        self.assertIn("可能不全或有误", text)
         self.assertIn("不是你自己（AI）的亲身经历", text)
         self.assertIn("最近成功同步", text)
         self.assertIn("《开会》", text)

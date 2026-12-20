@@ -37,6 +37,39 @@ class LifeSearchServiceTests(unittest.TestCase):
         self.store.close()
         self._temp.cleanup()
 
+    def test_diary_is_not_searched_or_returned(self):
+        self.store.diary_save("2026-11-18", "今天喝了咖啡。", "2026-11-18", "2026-11-18")
+        self.store.diary_search = lambda *args: self.fail("通用查询不得检索日记")
+
+        result = self.service.search("咖啡", NOW, "2026-11-18", "2026-11-18")
+
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["journal_evidence"], [])
+        self.assertNotIn("diary_evidence", result)
+
+    def test_diary_history_excludes_future_and_deleted_sources(self):
+        self.store.upsert_remote([
+            looki("past", "2026-11-18", "09:00", "10:00", "咖啡"),
+            looki("deleted", "2026-11-19", "09:00", "10:00", "咖啡"),
+            looki("future", "2026-11-20", "09:00", "10:00", "咖啡"),
+        ])
+        self.store.db.execute("UPDATE schedules SET remote_deleted=1 WHERE looki_id='deleted'")
+        self.store.db.execute("UPDATE schedules SET created_at='2026-11-18T00:00:00+00:00',updated_at='2026-11-18T00:00:00+00:00'")
+        result = self.service.diary_history("咖啡", "2026-11-20")
+        self.assertEqual([row["day"] for row in result], ["2026-11-18"])
+        self.assertEqual(self.service.diary_history("", "2026-11-20"), [])
+
+    def test_diary_history_excludes_later_schedule_and_journal_snapshots(self):
+        self.store.upsert_remote([looki("one", "2026-11-18", "09:00", "10:00", "咖啡")])
+        item = self.store.query("2026-11-18", "2026-11-18")[0]
+        self.store.upsert_journals([{"id": "j", "day": "2026-11-18", "title": "咖啡未来日志", "schedule_id": item["id"]}])
+        self.store.db.execute("UPDATE schedules SET created_at='2026-11-18T00:00:00+00:00',updated_at='2026-11-21T00:00:00+00:00'")
+        self.assertEqual(self.service.diary_history("咖啡", "2026-11-20"), [])
+        self.store.db.execute("UPDATE schedules SET updated_at='2026-11-18T00:00:00+00:00'")
+        rows = self.service.diary_history("咖啡", "2026-11-20")
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn("未来日志", str(rows))
+
     def test_matches_schedule_title_and_same_day_journal_content(self):
         self.store.upsert_remote([
             looki("xmas-1", "2025-12-25", "09:00", "11:00", "圣诞节班级活动", ["圣诞节", "礼物"], media_types=["photo"]),
@@ -186,6 +219,12 @@ class LifeSearchServiceTests(unittest.TestCase):
         result = self.service.search("舞蹈排练", NOW)
 
         self.assertEqual(result["journal_evidence"], [])
+        self.store.upsert_remote([
+            looki("study-unrelated", "2026-11-18", "09:00", "10:00", "高等数学", ["数学"]),
+        ])
+        result = self.service.search("舞蹈排练", NOW)
+        self.assertNotIn("study-unrelated", [row["looki_id"] for row in result["candidates"]])
+        self.assertEqual(result["journal_evidence"], [])
 
     def test_recent_task_is_searchable_but_expired_task_is_not(self):
         tasks = extract_journal_tasks("- [ ] 补交物理作业")
@@ -211,6 +250,18 @@ class LifeSearchServiceTests(unittest.TestCase):
 
         self.assertEqual([item["looki_id"] for item in result["candidates"]], ["study-new"])
         self.assertEqual([item["journal_id"] for item in result["journal_evidence"]], ["journal-new"])
+
+    def test_diary_history_respects_correction_update_time_without_exposing_note(self):
+        item_id = self.store.save({"date": "2026-11-16", "start": "2026-11-16T10:00:00+08:00", "end": "2026-11-16T11:00:00+08:00", "title": "咖啡" * 100, "keywords": []})
+        correction = self.store.add_correction(item_id, "实际喝的是茶")
+        with self.store.db:
+            self.store.db.execute("UPDATE schedules SET created_at=?,updated_at=? WHERE id=?", ("2026-11-16T00:00:00+00:00", "2026-11-16T00:00:00+00:00", item_id))
+            self.store.db.execute("UPDATE schedule_corrections SET created_at=?,updated_at=? WHERE id=?", ("2026-11-16T02:00:00+00:00", "2026-11-20T02:00:00+00:00", correction["id"]))
+        earlier = self.service.diary_history("咖啡", "2026-11-19")
+        self.assertEqual(earlier, [])
+        later = self.service.diary_history("咖啡", "2026-11-21")
+        self.assertEqual([row["day"] for row in later], ["2026-11-16"])
+        self.assertNotIn("实际喝的是茶", str(later))
 
     def test_life_schedules_includes_corrections(self):
         item_id = self.store.save({

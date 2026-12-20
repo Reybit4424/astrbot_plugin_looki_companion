@@ -180,11 +180,6 @@ body.side-lock,body.task-lock{overflow:hidden}
 .tl-audio-tag{display:flex;align-items:center;gap:5px;font-size:11px;font-weight:600;color:var(--clue-text);margin-bottom:4px}
 .tl-audio-tag::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--dot)}
 .tl-audio p{margin:0;font-size:12.5px;line-height:1.75;color:#5d4c12;white-space:pre-wrap}
-.tl-corrections{margin-top:10px;padding:8px 11px;border:1px solid #c9ddd4;border-radius:8px;background:var(--accent-soft)}
-.tl-correction-head{font-size:11px;font-weight:600;color:var(--accent);margin-bottom:4px}
-.tl-correction+.tl-correction{border-top:1px solid #d5e5dd;margin-top:7px;padding-top:7px}
-.tl-correction p{margin:0;font-size:12.5px;line-height:1.75;color:#315c4d;white-space:pre-wrap}
-.tl-correction time{display:block;margin-top:3px;font-size:11px;color:var(--muted)}
 
 /* ---------- Looki AI 日志与任务 ---------- */
 .tl-journal{margin-top:10px;padding:9px 11px;border:1px solid #d7e1ec;border-left:3px solid #7ba0c9;border-radius:0 8px 8px 0;background:#f5f9fd}
@@ -240,7 +235,6 @@ body.side-lock,body.task-lock{overflow:hidden}
 .task-ops .ghost{padding:0 4px;font-size:12px;line-height:1.4}
 .tl-journal-head{display:flex;align-items:center;gap:8px;margin-bottom:4px}
 .tl-journal-head .ghost{margin-left:auto}
-.tl-correction-ops{display:flex;gap:2px;justify-content:flex-end;margin-top:3px}
 .task-empty{font-size:12.5px;color:var(--muted);padding:10px 0}
 .flash{box-shadow:0 0 0 3px var(--accent-soft)!important;border-color:var(--accent)!important}
 .empty{color:var(--muted);text-align:center;padding:36px 0;font-size:13px}
@@ -311,7 +305,8 @@ body.side-lock,body.task-lock{overflow:hidden}
 #viewSettings .icon{background:transparent;border-color:var(--rhine-line);color:var(--rhine-text)}
 #viewSettings .icon:hover{background:var(--rhine);border-color:var(--rhine-dark);color:var(--rhine-text)}
 #viewSettings button:focus-visible,#viewSettings a:focus-visible{outline:2px solid var(--rhine);outline-offset:2px}
-#viewSettings .config-section-nav{position:sticky;top:65px;z-index:12;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));background:#eef1e9;border-bottom:1px solid var(--rhine-dark)}
+#viewSettings .config-section-nav{position:sticky;top:65px;z-index:12;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));background:#eef1e9;border-bottom:1px solid var(--rhine-dark);transition:top .22s ease}
+#viewSettings.nav-topbar-hidden .config-section-nav{top:0}
 #viewSettings .config-section-nav a{display:flex;align-items:center;gap:9px;min-width:0;padding:12px 15px;border-right:1px solid var(--rhine-line);color:var(--rhine-muted);text-decoration:none;font-size:12.5px;white-space:nowrap}
 #viewSettings .config-section-nav a:last-child{border-right:0}
 #viewSettings .config-section-nav a i{font:10px/1 Consolas,monospace;color:#899482}
@@ -410,7 +405,7 @@ input:focus,select:focus,textarea:focus{outline:2px solid var(--accent-soft);bor
 .keyrow{display:flex;gap:6px}
 .keyrow input{flex:1}
 
-/* ---------- 编辑弹窗 ---------- */
+/* ---------- 文本编辑弹窗 ---------- */
 dialog{width:min(520px,94vw);border:1px solid var(--line);border-radius:14px;padding:20px;box-shadow:0 20px 50px rgba(20,40,32,.16)}
 dialog::backdrop{background:rgba(24,38,31,.32)}
 dialog h2{font-size:16px;margin-bottom:14px}
@@ -473,14 +468,46 @@ dialog menu button.danger{color:#b4451f;border-color:#ecc9bd}
 .out-row:hover,.out-row.cur{background:var(--accent-soft)}
 .out-row.cur .out-title{color:var(--accent)}
 input,select,textarea{border-radius:0}
+#viewDiary{display:grid;grid-template-columns:minmax(0,1fr) 310px;gap:18px;max-width:1320px;margin:20px auto;padding:0;border:0;background:none;box-shadow:none;align-items:start}
+#viewDiary[hidden]{display:none!important}
+.diary-view{min-width:0;min-height:520px;padding:40px 52px;background:#fafaf7;border:1px solid #d9ddd5;box-shadow:0 4px 18px rgba(30,40,30,.05)}
+.diary-side{position:sticky;top:78px;padding:16px;background:var(--surface);border:1px solid var(--line)}
+.diary-side .diary-cal-head{display:flex;align-items:center;gap:6px;margin-bottom:10px}
+.diary-side .diary-cal-head h3{flex:1;text-align:center;font-size:14px}
+.diary-side .diary-cal-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:2px}
+.diary-cal-grid .dow{font-size:11px;color:var(--muted);text-align:center;padding:2px 0 4px}
+.diary-cell{position:relative;min-width:0;aspect-ratio:1;border:1px solid transparent;background:none;padding:2px 0 5px;text-align:center;font-size:12px}
+.diary-cell .num{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px}
+.diary-cell.out{color:#b5bbb0}
+.diary-cell.sel{border-color:var(--accent);background:var(--accent-soft)}
+.diary-cell.today .num{background:var(--accent);color:var(--rhine)}
+.diary-cell.has-diary:after{content:"";position:absolute;bottom:3px;left:50%;width:5px;height:5px;transform:translateX(-50%);border-radius:50%;background:#d4a900}
+.diary-legend{display:flex;align-items:center;gap:7px;margin-top:10px;font-size:11.5px;color:var(--muted)}
+.diary-legend i{width:6px;height:6px;border-radius:50%;background:#d4a900}
+.diary-side-today{width:100%;margin-top:12px}
+@media(max-width:960px){#viewDiary{grid-template-columns:minmax(0,1fr);width:calc(100% - 32px)}.diary-side{position:static;order:-1}}
+@media(max-width:600px){#viewDiary{width:calc(100% - 20px);margin:10px auto}.diary-view{padding:24px 18px;min-height:400px}.diary-head h2{width:100%}.diary-side{padding:12px}.diary-cell{aspect-ratio:1.15}}
+.diary-head,.diary-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.diary-head{padding-bottom:20px;border-bottom:1px solid #d9ddd5}
+.diary-head h2{margin-right:auto;font-size:16px}
+.diary-head input,.diary-manage input[type=date]{border:1px solid var(--line);background:var(--surface);padding:6px;max-width:100%}
+.diary-actions{margin:12px 0}
+.diary-manage{margin-top:20px;padding-top:16px;border-top:1px solid var(--line)}
+.diary-manage h4{margin:0 0 10px;font-size:14px}
+.diary-editor{width:100%;min-height:240px;padding:12px;border:1px solid var(--line);background:var(--surface);resize:vertical}
+.diary-message{margin:12px 0}
+#diaryContent{padding-top:20px;line-height:1.9}
+#diaryContent .md-section{border:0;padding-left:0;margin-bottom:20px}
+#diaryContent .md-body p{margin-bottom:14px}
+@media(max-width:600px){.diary-view{margin:12px;padding:24px 18px;min-height:400px}.diary-head h2{width:100%}}
 </style>
 </head>
 <body>
 
 <header class="topbar">
   <button class="icon panel-toggle" id="taskToggle" aria-controls="taskPanel" aria-expanded="true" title="收起左侧任务面板" aria-label="收起左侧任务面板">&lt;</button>
-  <div class="brand"><span class="logo">RL</span><div class="brand-copy"><strong>RHINE LAB</strong><h1>Looki 日程</h1></div><span class="status" id="status">正在读取同步状态…</span></div>
-  <nav class="tabs"><button class="tab active" id="tabPlan">日程</button><button class="tab" id="tabTasks">任务</button><button class="tab" id="tabSettings">设置</button></nav>
+  <div class="brand"><span class="logo">LK</span><div class="brand-copy"><strong>LOOKI</strong><h1>日程管理</h1></div><span class="status" id="status">正在读取同步状态…</span></div>
+  <nav class="tabs"><button class="tab active" id="tabPlan">日程</button><button class="tab" id="tabTasks">任务</button><button class="tab" id="tabDiary">Bot 日记</button><button class="tab" id="tabSettings">设置</button></nav>
   <div class="acts"><button class="primary" id="sync">立即同步</button><button class="icon panel-toggle" id="sideToggle" aria-controls="sidePanel" aria-expanded="true" title="收起右侧日历" aria-label="收起右侧日历">&gt;</button></div>
 </header>
 
@@ -560,6 +587,20 @@ input,select,textarea{border-radius:0}
   </div>
 </main>
 
+<section id="viewDiary" hidden>
+  <main class="card diary-view">
+    <div class="diary-head"><h2>Bot 陪伴日记</h2><input type="date" id="diaryDay" aria-label="日记日期"></div>
+    <p class="meta diary-message" id="diaryMessage" role="status"></p>
+    <div id="diaryContent"></div>
+  </main>
+  <aside class="diary-side" aria-label="日记日历">
+    <div class="diary-cal-head"><button class="icon" id="diaryMonthPrev" aria-label="上个月">‹</button><h3 id="diaryCalTitle"></h3><button class="icon" id="diaryMonthNext" aria-label="下个月">›</button></div>
+    <div class="diary-cal-grid" id="diaryCalGrid"></div>
+    <div class="diary-legend"><i></i><span>有 Bot 日记</span></div>
+    <button class="icon diary-side-today" id="diaryToday">今天</button>
+  </aside>
+</section>
+
 <main class="card rhine-config" id="viewSettings" hidden>
   <header class="config-page-intro">
     <div class="config-title-block">
@@ -626,11 +667,21 @@ input,select,textarea{border-radius:0}
         <section class="config-card" id="sec-journal">
           <div class="config-card-head"><h3>日记与任务</h3><p class="meta">时间轴显示与任务清理规则。</p><span class="config-code">TASK.03</span></div>
           <div class="config-form-grid">
-            <label class="full">任务逾期天数<input id="cfgTaskExpireDays" type="number" min="0" max="365"><small>来源日期距今超过该天数的未完成任务不再进入检索与提醒，页面仍可查看；默认 3 天。</small></label>
+            <label class="full">任务保留天数<input id="cfgTaskExpireDays" type="number" min="1" max="365"><small>任务聚合和 Bot 提醒只保留最近几天；默认 3 天，即今天、昨天、前天。</small></label>
           </div>
           <div class="toggle-list">
+            <label class="toggle-row"><input id="cfgBotDiary" type="checkbox"><span>启用 Bot 日记<small>关闭后停止自动生成、手动生成及聊天检索，已有日记仍可查看和编辑</small></span></label>
+            <label class="toggle-row"><input id="cfgContinuousMemory" type="checkbox"><span>启用连续记忆<small>生成 Bot 日记时召回和提取连续记忆</small></span></label>
             <label class="toggle-row"><input id="cfgShowJournals" type="checkbox"><span>在时间轴中显示 Looki AI 日志与总结<small>只影响页面展示，不影响日志同步与任务完成状态</small></span></label>
             <label class="toggle-row"><input id="cfgHideDeleted" type="checkbox"><span>任务聚合页隐藏已删除任务<small>关闭后已删除任务在列表末尾以删除线显示，可再次恢复</small></span></label>
+          </div>
+          <div class="diary-manage">
+            <h4>Bot 日记管理</h4>
+            <p class="meta">日记保存和生成会立即生效，与插件设置分别保存。</p>
+            <label>日记日期 <input type="date" id="diaryManageDay" aria-label="管理日记日期"></label>
+            <div class="diary-actions"><button class="icon" id="diaryEdit" disabled>编辑</button><button class="primary" id="diarySave" hidden>保存</button><button class="icon" id="diaryCancel" hidden>取消</button><button class="primary" id="diaryGenerate" disabled>生成</button></div>
+            <p class="meta diary-message" id="diaryManageMessage" role="status"></p>
+            <textarea class="diary-editor" id="diaryEditor" aria-label="日记内容" hidden></textarea>
           </div>
         </section>
 
@@ -641,7 +692,7 @@ input,select,textarea{border-radius:0}
             <label class="full">独立提醒间隔（分钟）<input id="cfgTaskReminderInterval" type="number" min="1" max="10080"><small>每个接收人在间隔内最多收到一条，只选模型认为最有价值的一项任务；默认 60 分钟。</small></label>
           </div>
           <div class="toggle-list">
-            <label class="toggle-row"><input id="cfgTaskReminders" type="checkbox"><span>启用 Bot 任务提醒<small>由模型筛选值得提醒的事项，并生成符合 Bot 人设的自然话术</small></span></label>
+            <label class="toggle-row"><input id="cfgTaskReminders" type="checkbox"><span>允许 Bot 提醒任务<small>关闭后 Bot 不会主动发送任务提醒；开启后按下方接收人和提醒间隔执行</small></span></label>
             <label class="toggle-row"><input id="cfgTaskAutoDelete" type="checkbox"><span>自动删除低价值任务<small>软删除本轮未选中的任务；已有提醒记录或被其他接收人选中的任务保留</small></span></label>
             <label class="toggle-row"><input id="cfgTaskCompletion" type="checkbox"><span>识别私聊完成回复<small>回复“完成了”“搞定了”等，将最近一次提醒且未完成的任务标为完成</small></span></label>
           </div>
@@ -777,18 +828,33 @@ setTask(taskOpen);
 
 /* ---------- 标签页 ---------- */
 function switchTab(name){
+  if(!$('viewSettings').hidden&&name!=='settings'){
+    if(diaryBusy)return false;
+    if(diaryEditing&&$('diaryEditor').value!==diaryText&&!confirm('放弃未保存的日记修改？'))return false;
+    diaryEditing=false;
+  }
+  if((!$('viewDiary').hidden&&name!=='diary')||(!$('viewSettings').hidden&&name!=='settings'))diaryRequest++;
   $('tabPlan').classList.toggle('active',name==='plan');
   $('tabTasks').classList.toggle('active',name==='tasks');
+  $('tabDiary').classList.toggle('active',name==='diary');
   $('tabSettings').classList.toggle('active',name==='settings');
   $('viewPlan').hidden=name!=='plan';
   $('viewTasks').hidden=name!=='tasks';
+  $('viewDiary').hidden=name!=='diary';
   $('viewSettings').hidden=name!=='settings';
   if(name!=='plan'&&narrow()){setSide(false);setTask(false)}
   if(name==='tasks')loadTasks();
+  if(name==='diary'||name==='settings'){
+    if(!diarySelectedDay)diarySelectedDay=day;
+    $('diaryDay').value=diarySelectedDay;$('diaryManageDay').value=diarySelectedDay;
+    loadDiary();
+  }
+  return true;
 }
 $('tabPlan').onclick=()=>switchTab('plan');
 $('tabTasks').onclick=()=>switchTab('tasks');
-$('tabSettings').onclick=async()=>{switchTab('settings');window.scrollTo({top:0});await loadConfig()};
+$('tabDiary').onclick=()=>switchTab('diary');
+$('tabSettings').onclick=async()=>{if(!$('viewSettings').hidden)return;if(switchTab('settings')){window.scrollTo({top:0});await loadConfig()}};
 
 /* ---------- 月视图 ---------- */
 async function loadCalendar(){
@@ -908,6 +974,91 @@ function markdownBody(text,className){
   splitMarkdownSections(host);
   return host;
 }
+let diaryText='',diaryExists=false,diaryReady=false,diaryEditing=false,diaryBusy=false,diaryRequest=0,diarySelectedDay='',diaryEnabled=true,diaryToday='',diaryCalY,diaryCalM;
+{const n=new Date();diaryCalY=n.getFullYear();diaryCalM=n.getMonth()+1}
+function diaryControls(){
+  $('diaryEdit').disabled=!diaryReady||diaryBusy||diaryEditing;
+  $('diaryGenerate').disabled=!diaryReady||diaryBusy||diaryEditing||!diaryEnabled;
+  $('diaryGenerate').textContent=diaryExists?'重新生成':'生成';
+  $('diarySave').hidden=!diaryEditing;$('diaryCancel').hidden=!diaryEditing;
+  $('diarySave').disabled=diaryBusy;$('diaryCancel').disabled=diaryBusy;
+  $('diaryEditor').hidden=!diaryEditing;$('diaryEditor').disabled=diaryBusy;
+  for(const id of ['diaryDay','diaryManageDay','diaryToday'])$(id).disabled=diaryBusy;
+  for(const id of ['diaryMonthPrev','diaryMonthNext'])$(id).disabled=diaryBusy;
+}
+function diaryMessage(text,error=false){for(const id of ['diaryMessage','diaryManageMessage']){$(id).textContent=text;$(id).classList.toggle('err',error)}}
+window.addEventListener('beforeunload',e=>{if(diaryEditing&&$('diaryEditor').value!==diaryText){e.preventDefault();e.returnValue=''}});
+function renderDiary(){
+  $('diaryContent').replaceChildren();
+  if(diaryExists)$('diaryContent').append(markdownBody(diaryText));
+  diaryMessage(!diaryEnabled?'Bot 日记已关闭':diaryExists?'':'这一天还没有 Bot 陪伴日记');
+  diaryControls();
+}
+async function loadDiary(){
+  const requested=$('diaryDay').value;if(!requested)return;
+  const request=++diaryRequest;diarySelectedDay=requested;diaryCalY=Number(requested.slice(0,4));diaryCalM=Number(requested.slice(5,7));diaryReady=false;diaryEditing=false;diaryExists=false;diaryText='';
+  $('diaryContent').replaceChildren();diaryMessage('正在加载日记…');diaryControls();
+  try{
+    const result=await bridge.apiGet('diary',{day:requested});
+    if(request!==diaryRequest)return;
+    if(result?.error)throw new Error(result.error);
+    diaryEnabled=result?.enabled!==false;diaryToday=result?.today||'';
+    const record=result?.diary===undefined?result:result.diary;
+    diaryExists=typeof record==='string'||(record!=null&&typeof record.content==='string');
+    diaryText=typeof record==='string'?record:(record?.content||'');
+    diaryReady=true;renderDiary();
+    renderDiaryCalendar();
+  }catch(err){if(request===diaryRequest){diaryMessage('读取失败：'+(err?.message||err),true);diaryControls()}}
+}
+async function renderDiaryCalendar(){
+  const y=diaryCalY,m=diaryCalM;
+  $('diaryCalTitle').textContent=`${y}年${m}月`;
+  const first=new Date(y,m-1,1), start=new Date(y,m-1,1-first.getDay()), days=[];
+  for(let i=0;i<42;i++){const d=new Date(start);d.setDate(start.getDate()+i);days.push(d)}
+  let density={};
+  try{density=await bridge.apiGet('diary-density',{year:y,month:m})||{}}catch(err){diaryMessage('日历读取失败：'+(err?.message||err),true)}
+  const grid=$('diaryCalGrid');grid.replaceChildren();
+  for(const label of ['日','一','二','三','四','五','六']){const el=document.createElement('div');el.className='dow';el.textContent=label;grid.append(el)}
+  for(const d of days){const day=fmt(d),cell=document.createElement('button');cell.className='diary-cell';cell.type='button';cell.innerHTML=`<span class="num">${d.getDate()}</span>`;if(d.getMonth()!==m-1)cell.classList.add('out');if(day===diarySelectedDay)cell.classList.add('sel');if(day===diaryToday)cell.classList.add('today');if(density[day])cell.classList.add('has-diary');cell.onclick=()=>diaryChange(day);grid.append(cell)}
+}
+function diaryChange(next){
+  if(!next||next===diarySelectedDay||(diaryEditing&&$('diaryEditor').value!==diaryText&&!confirm('放弃未保存的日记修改？'))){$('diaryDay').value=diarySelectedDay;$('diaryManageDay').value=diarySelectedDay;return}
+  $('diaryDay').value=next;$('diaryManageDay').value=next;loadDiary();
+}
+$('diaryDay').onchange=()=>diaryChange($('diaryDay').value);
+$('diaryManageDay').onchange=()=>diaryChange($('diaryManageDay').value);
+$('diaryMonthPrev').onclick=()=>{diaryCalM--;if(diaryCalM<1){diaryCalM=12;diaryCalY--}renderDiaryCalendar()};
+$('diaryMonthNext').onclick=()=>{diaryCalM++;if(diaryCalM>12){diaryCalM=1;diaryCalY++}renderDiaryCalendar()};
+$('diaryToday').onclick=()=>{const day=todayStr();diaryCalY=Number(day.slice(0,4));diaryCalM=Number(day.slice(5,7));diaryChange(day);renderDiaryCalendar()};
+$('diaryEdit').onclick=()=>{diaryEditing=true;$('diaryEditor').value=diaryText;diaryMessage('');diaryControls();$('diaryEditor').focus()};
+$('diaryCancel').onclick=()=>{if($('diaryEditor').value!==diaryText&&!confirm('放弃未保存的日记修改？'))return;diaryEditing=false;renderDiary()};
+$('diarySave').onclick=async()=>{
+  diaryBusy=true;diaryMessage('正在保存…');diaryControls();
+  try{
+    const content=$('diaryEditor').value;
+    const result=await bridge.apiPost('diary/save',{day:diarySelectedDay,content});
+    if(result?.error)throw new Error(result.error);
+    diaryText=content;diaryExists=true;diaryEditing=false;renderDiary();await renderDiaryCalendar();diaryMessage('保存成功');
+  }catch(err){diaryMessage('保存失败：'+(err?.message||err),true)}
+  finally{diaryBusy=false;diaryControls()}
+};
+$('diaryGenerate').onclick=async()=>{
+  const overwrite=diaryExists;
+  if(diarySelectedDay===diaryToday&&!confirm('当天尚未结束，确定生成吗？'))return;
+  if(overwrite&&!confirm('重新生成将覆盖这一天已有的日记，确定继续吗？'))return;
+  diaryBusy=true;diaryMessage('正在生成日记…');diaryControls();
+  try{
+    const result=await bridge.apiPost('diary/generate',{day:diarySelectedDay,overwrite});
+    if(result?.error)throw new Error(result.error);
+    if(result?.saved===false){
+      if(result.reason==='exists'&&result.diary){diaryText=result.diary.content;diaryExists=true;renderDiary()}
+      diaryMessage(result.reason==='no_material'?'未生成日记：当天没有可用的 Looki 素材':result.reason==='exists'?'未生成日记：当天已有日记': '未生成日记：'+(result.reason||'未知原因'),true);
+      return;
+    }
+    await loadDiary();
+  }catch(err){diaryMessage('生成失败：'+(err?.message||err),true)}
+  finally{diaryBusy=false;diaryControls()}
+};
 function journalText(content){
   return String(content||'').split('\n')
     .filter(line=>!/^\s*[-*+]\s*\[[ xX✓✔]?\]\s*/.test(line))
@@ -1012,18 +1163,6 @@ function editJournal(journal){
     await bridge.apiPost(`journals/${journal.id}/update`,{content:value});
     await loadDay();
   }});
-}
-function editCorrection(item,correction){
-  openTextEditor({title:correction?'修改纠正总结':'新增纠正总结',value:correction?correction.note:'',maxlength:2000,rows:6,onSave:async value=>{
-    if(correction)await bridge.apiPost(`corrections/${correction.id}/update`,{note:value});
-    else await bridge.apiPost(`events/${item.id}/corrections`,{note:value});
-    await loadDay();
-  }});
-}
-async function removeCorrection(correction){
-  if(!confirm('删除这条纠正总结？'))return;
-  try{await bridge.apiPost(`corrections/${correction.id}/delete`,{});await loadDay()}
-  catch(err){alert('删除失败：'+(err?.message||err))}
 }
 let textSaveHandler=null;
 const textEditor=$('textEditor');
@@ -1170,9 +1309,6 @@ function timelineItem(item){
   }
 
   const ops=document.createElement('span');ops.className='tl-ops';
-  const correctionBtn=document.createElement('button');correctionBtn.type='button';correctionBtn.className='ghost';correctionBtn.textContent='纠正';
-  correctionBtn.onclick=e=>{e.stopPropagation();editCorrection(item,null)};
-  ops.append(correctionBtn);
   const editBtn=document.createElement('button');editBtn.type='button';editBtn.className='ghost';editBtn.textContent='编辑';
   editBtn.onclick=e=>{e.stopPropagation();edit(item)};
   ops.append(editBtn);titleRow.append(ops);
@@ -1192,24 +1328,6 @@ function timelineItem(item){
     const box=document.createElement('div');box.className='tl-audio';
     const tag=document.createElement('div');tag.className='tl-audio-tag';tag.textContent='音频摘要 · Looki 生成（不是原始录音）';
     box.append(tag,markdownBody(item.audio_summary,'tl-audio-body'));body.append(box);
-  }
-  if(item.corrections&&item.corrections.length){
-    const box=document.createElement('div');box.className='tl-corrections';
-    const head=document.createElement('div');head.className='tl-correction-head';head.textContent='Bot 纠正总结 · 以最新注记为准';
-    box.append(head);
-    for(const correction of item.corrections){
-      const note=document.createElement('div');note.className='tl-correction';
-      const p=document.createElement('p');p.textContent=correction.note;
-      const time=document.createElement('time');time.dateTime=correction.created_at;
-      time.textContent=new Date(correction.created_at).toLocaleString('zh-CN');
-      const cOps=document.createElement('div');cOps.className='tl-correction-ops';
-      cOps.append(
-        opButton('编辑','修改这条纠正',()=>editCorrection(item,correction)),
-        opButton('删除','删除这条纠正',()=>removeCorrection(correction))
-      );
-      note.append(p,time,cOps);box.append(note);
-    }
-    body.append(box);
   }
   const related=dayTasks.filter(task=>task.schedule_id===item.id);
   if(related.length){
@@ -1404,6 +1522,8 @@ async function loadConfig(){
   $('cfgWhitelistUsers').value=c.whitelist_user_ids||'';
   $('cfgWhitelistGroups').value=c.whitelist_group_ids||'';
   $('cfgShowJournals').checked=c.show_looki_journals!==false;
+  $('cfgBotDiary').checked=c.enable_bot_diary!==false;
+  $('cfgContinuousMemory').checked=c.enable_continuous_memory!==false;
   $('cfgHideDeleted').checked=c.hide_deleted_tasks!==false;
   $('cfgTaskReminders').checked=!!c.enable_task_reminders;
   $('cfgTaskExpireDays').value=c.task_expire_days??3;
@@ -1463,8 +1583,10 @@ window.addEventListener('scroll',()=>{
   setActiveSection(cur.id.replace('sec-',''));
 },{passive:true});
 setActiveSection('sync');
-$('cfgCancel').onclick=async()=>{await loadConfig();switchTab('plan')};
+$('cfgCancel').onclick=()=>{switchTab('plan')};
 $('cfgSave').onclick=async()=>{
+  if(diaryBusy)return;
+  if(diaryEditing&&$('diaryEditor').value!==diaryText&&!confirm('放弃未保存的日记修改并保存设置？'))return;
   const body={
     looki_api_key:$('cfgKey').value.trim(),looki_base_url:$('cfgUrl').value.trim(),
     auto_sync:$('cfgAuto').checked,clue_scope:$('cfgScope').value,
@@ -1474,6 +1596,7 @@ $('cfgSave').onclick=async()=>{
     clue_days:+$('cfgClueDays').value,max_clues:+$('cfgMaxClues').value,
     whitelist_user_ids:$('cfgWhitelistUsers').value,whitelist_group_ids:$('cfgWhitelistGroups').value,
     show_looki_journals:$('cfgShowJournals').checked,hide_deleted_tasks:$('cfgHideDeleted').checked,enable_task_reminders:$('cfgTaskReminders').checked,
+    enable_bot_diary:$('cfgBotDiary').checked,enable_continuous_memory:$('cfgContinuousMemory').checked,
     task_expire_days:+$('cfgTaskExpireDays').value,
     task_reminder_user_ids:$('cfgReminderUsers').value,
     task_reminder_interval_minutes:+$('cfgTaskReminderInterval').value,
@@ -1485,14 +1608,16 @@ $('cfgSave').onclick=async()=>{
     image_api_base_url:$('cfgImageApiUrl').value.trim(),image_api_model:$('cfgImageApiModel').value.trim(),
     image_api_key:$('cfgImageApiKey').value.trim(),
   };
-  try{await bridge.apiPost('config',body);await loadConfig();await status();switchTab('plan');loadPlan()}
+  try{await bridge.apiPost('config',body);await loadConfig();await status();diaryEditing=false;if(switchTab('plan'))loadPlan()}
   catch(err){alert('保存失败：'+(err?.message||err))}
 };
 
 let lastScrollY=window.scrollY;
 window.addEventListener('scroll',()=>{
   const y=window.scrollY;
-  document.querySelector('.topbar').classList.toggle('hide',y>lastScrollY&&y>80);
+  const hidden=y>lastScrollY&&y>80;
+  document.querySelector('.topbar').classList.toggle('hide',hidden);
+  $('viewSettings').classList.toggle('nav-topbar-hidden',hidden);
   lastScrollY=y;
 },{passive:true});
 
