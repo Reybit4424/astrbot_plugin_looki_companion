@@ -2,7 +2,7 @@
 
 <p align="center"><strong>Looki × AstrBot</strong></p>
 
-[![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.23.1-2f6f5e "AstrBot")](https://github.com/AstrBotDevs/AstrBot) [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab "Python")](https://www.python.org/) [![Version](https://img.shields.io/badge/version-0.9.2-176b56 "Version")](https://github.com/Reybit4424/astrbot_plugin_looki_companion/releases) [![License](https://img.shields.io/badge/license-MIT-e0a908 "License")](LICENSE)
+[![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.23.1-2f6f5e "AstrBot")](https://github.com/AstrBotDevs/AstrBot) [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab "Python")](https://www.python.org/) [![Version](https://img.shields.io/badge/version-0.9.3-176b56 "Version")](https://github.com/Reybit4424/astrbot_plugin_looki_companion/releases) [![License](https://img.shields.io/badge/license-MIT-e0a908 "License")](LICENSE)
 
 > 以前，是虚拟伴侣看着时间轴给你发自拍；现在，换你把一天分享给它，让它看看你的二次元分身都经历了什么
 
@@ -146,7 +146,7 @@ Pillow>=10.0.0,<13.0.0
 
 **私聊查询默认不限定管理员**：任何能与机器人私聊的人，都可能通过日程、日志和图片工具读取你的个人生活数据。面向公众提供机器人服务前，请在 AstrBot 组件权限中把这些工具限制为管理员，或确认所有私聊用户都可以访问这些数据。
 
-`add_looki_correction` 始终只面向 AstrBot 管理员；近期线索注入按 `clue_scope` 单独判断。
+对话校正工具已移除，插件不会根据聊天自动修改日程、覆盖旧观察或使旧观察失效。近期线索注入按 `clue_scope` 单独判断。
 
 ### 查询日程
 
@@ -156,9 +156,13 @@ Pillow>=10.0.0,<13.0.0
 
 ### Bot 日记
 
-`enable_bot_diary` 默认开启。每天 07:00 后的自动同步周期会尝试根据前一天的 Looki 时间轴，以 Bot 的视角生成日记。已有日记不会自动覆盖，没有可用素材时跳过。日历页支持查看、编辑和手动生成。关闭后仍可查看和编辑历史日记。
+`enable_bot_diary` 默认开启。每天 07:00 后的自动同步周期会尝试根据前一天的 Looki 时间轴和已保存的管理员私聊问答，以绑定会话当前选择的人格和模型生成日记。尚未绑定时使用默认人格与模型。已有日记不会自动覆盖，没有可用素材时跳过。日历页支持查看、编辑和手动生成。关闭后仍可查看和编辑历史日记。
 
-`enable_continuous_memory` 默认开启，生成时可召回和提取连续记忆。生成日记会将相关生活素材发送给配置的对话模型，与 Looki 自带的 AI 日志同步不同。
+`enable_continuous_memory` 默认开启。插件会将首个成功保存完整问答的管理员私聊绑定为观察来源，只保存该私聊后续的用户与 Bot 文本。生成日记时可从真实问答中提取带原文证据的用户自述、Bot 观察和共同经历，并在该绑定私聊按相关性召回。Looki 素材在提示词中标为外部观察，共同经历要求来自真实问答。
+
+观察素材与日记按会话归属隔离。删除原生会话后，对应问答停止参与召回，派生观察失效，已生成日记正文仍保留。升级前没有归属信息的日记保留在管理页面，不自动归属给新绑定会话，也不会被该会话重新生成覆盖。
+
+关闭连续记忆后，停止新问答采集、观察提取与记忆注入，已有数据保留。Bot 日记开关独立控制日记生成，关闭它不会同时停止问答采集。生成日记会将相关生活素材和问答发送给所选对话模型，与 Looki 自带的 AI 日志同步不同。
 
 ## 近期线索注入
 
@@ -207,7 +211,10 @@ data/plugin_data/astrbot_plugin_looki_companion/schedules.sqlite3
 
 - `schedules`：原始日程、手工补录、编辑标记、软删除、采集模式和媒体类型。
 - `schedule_corrections`：仅保留历史数据，不再提供校正入口。
-- `bot_diaries`：Bot 日记正文及编辑状态。
+- `bot_diaries`：Bot 日记正文、编辑状态与会话归属。
+- `memories`：历史生活证据记忆及停用状态。
+- `observer_turns`：绑定管理员私聊的问答文本与来源会话。
+- `observer_notes`：带原文证据的观察、类型与有效状态。
 - `looki_journals`：Looki AI 日志正文、类型、录音时间、匹配状态与对应的日程 `schedule_id`。
 - `looki_tasks`：从日志中提取的任务、完成状态、软删除、排序、编辑保护与提醒去重时间。
 - `task_reminders`：各接收人的实际提醒原文与时间，用于提醒间隔、接收人去重、完成回复定位和后续私聊上下文。
@@ -221,6 +228,8 @@ data/plugin_data/astrbot_plugin_looki_companion/schedules.sqlite3
 - 开启任务提醒后，待评估任务的 ID、提出日期、所属区域、正文和最多 4000 字符的来源日志会交给当前对话模型，用于筛选和按接收人会话选择的人格生成提醒。每个接收人按独立间隔最多收到一条、只包含一项任务。未选中的任务默认暂缓，仅当全体接收人均发送成功且模型一致明确判为无价值时才软删除；已有提醒记录的任务不会自动删除，关闭自动删除时保留任务并允许后续重新评估。模型不可用、调用失败或输出异常时不发送、不删除、不标记，下次同步重试。
 - 同一条有效提醒仅在相关私聊中自动补充一次提醒原文与任务要点。明确追问可再次获取，并附最多 120 字符的来源摘录；非接收人、群聊、关闭任务提醒或任务完成后均不注入。
 - 完成回复只处理提醒接收人的私聊明确短句，规则在本地执行，不额外调用模型；只完成唯一有效且为最近提醒的任务，或与所引用的机器人提醒原文唯一匹配的有效任务，没有匹配任务时消息继续走正常聊天流程。
+- 连续记忆默认开启，会在本地保存首个绑定管理员私聊的问答文本，每条用户文本和 Bot 文本各最多 4000 字符。日记生成会向会话所选模型发送限量 Looki 素材、私聊问答和相关历史观察；手动生成当天日记时还可能使用当前原生会话的近期文本上下文。群聊及其他私聊不采集到该观察来源。
+- 删除会话和停用观察采用逻辑失效，原始文本及已生成日记可能仍在 SQLite 中保留；关闭开关也不会物理清除既有数据。数据库及其备份应按私聊记录保护。
 - 原始 JSON 默认不写入数据库；开启 `store_raw_json` 后也仅供本地调试，Web API 不返回该字段。
 - 私聊查询默认不限定管理员；公众 Bot 应结合 AstrBot 组件权限限制日程、日志与图片工具的使用者。
 - WebUI 读写通过 AstrBot 插件页面认证 bridge 调用，匿名请求返回 401。
@@ -256,6 +265,7 @@ astrbot_plugin_looki_companion/
 ├─ image_service.py         # 找图、视频抽帧、多模态选图与图生图
 ├─ intent_service.py        # 对话意图识别与指代承接（纯规则）
 ├─ life_search_service.py   # 本地活动检索与匹配打分
+├─ observer_service.py      # 日记响应解析、原文证据校验与会话文本提取
 ├─ _conf_schema.json        # AstrBot 配置定义
 ├─ metadata.yaml            # 插件元信息
 ├─ requirements.txt         # Python 依赖
@@ -280,6 +290,14 @@ astrbot_plugin_looki_companion/
 - 视频功能额外依赖系统 `ffmpeg` / `ffprobe`，其余核心日程功能不依赖它们。
 
 ## 更新日志
+
+### v0.9.3
+
+- 日记接入绑定管理员私聊的真实问答，跟随会话人格和模型，观察保留原文证据与类型。
+- 移除自动纠正逻辑，不根据聊天自动覆盖或停用旧观察；校正工具不再注册。
+- 修复日记及观察的会话归属隔离、删除来源后的召回失效、首次绑定并发竞争和日记与观察写入的原子性。
+- 修复历史日记的时间边界，避免混入目标日期之后的问答、修改或记忆。
+- 数据库升级至 schema 15，保留旧日记正文，补充问答采集、模型调用与逻辑删除的隐私说明。
 
 ### v0.9.2
 

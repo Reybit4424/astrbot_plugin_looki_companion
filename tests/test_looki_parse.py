@@ -114,6 +114,8 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.config = {}
         self.plugin.store = MagicMock()
         self.plugin.store.diary_get.return_value = None
+        self.plugin.store.diary_save_with_notes.return_value = {"saved": True, "observations": 0, "duplicates": 0, "invalid": 0}
+        self.plugin.store.observer_binding.return_value = {}
         self.plugin.store.life_schedules.return_value = [{"id": "one", "looki_id": "one", "source": "looki", "date": "2026-11-20", "title": "活动", "created_at": "2026-11-20T02:00:00+00:00", "updated_at": "2026-11-20T02:00:00+00:00", "corrections": []}]
         self.plugin.schedule_provider = SimpleNamespace(fetch=AsyncMock(return_value=[]), last_sync_error="")
         model = SimpleNamespace(text_chat=AsyncMock(return_value=SimpleNamespace(completion_text="日记")))
@@ -225,20 +227,20 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.store.life_schedules.return_value = []
         result = await self.plugin.generate_diary(self.day, overwrite=True)
         self.assertEqual(result["reason"], "no_material")
-        self.plugin.store.diary_save.assert_not_called()
+        self.plugin.store.diary_save_with_notes.assert_not_called()
 
     async def test_failed_sync_does_not_write(self):
         self.plugin.schedule_provider.fetch.side_effect = RuntimeError("network")
         with self.assertRaises(RuntimeError):
             await self.plugin.generate_diary(self.day, overwrite=True)
-        self.plugin.store.diary_save.assert_not_called()
+        self.plugin.store.diary_save_with_notes.assert_not_called()
 
     async def test_generation_uses_target_moments_and_persona(self):
         self.plugin.schedule_provider.fetch.return_value = [{"date": self.day.isoformat(), "title": "活动", "start": "10:00", "end": "11:00"}]
         result = await self.plugin.generate_diary(self.day)
         self.assertTrue(result["saved"])
         self.plugin.schedule_provider.fetch.assert_awaited_once_with(self.day, self.day, "Asia/Shanghai")
-        self.plugin.store.diary_save.assert_called_once_with("2026-11-20", "日记", "2026-11-20", "2026-11-20", overwrite=False, edited=False)
+        self.plugin.store.diary_save_with_notes.assert_called_once_with("2026-11-20", "日记", "2026-11-20", "2026-11-20", "", [], overwrite=False)
         self.assertIn("人设", self.plugin.context.get_using_provider().text_chat.await_args_list[0].kwargs["system_prompt"])
 
     async def test_corrections_are_excluded_from_diary_material(self):
@@ -246,7 +248,7 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.store.life_schedules.return_value[0].update(looki_id="remote-1", corrections=[{"note": "实际地点是教室", "created_at": "2026-11-20T02:00:00+00:00", "updated_at": "2026-11-20T02:00:00+00:00"}])
         await self.plugin.generate_diary(self.day)
         args = self.plugin.context.get_using_provider().text_chat.await_args_list[0].kwargs
-        materials = json.loads(args["prompt"].split("素材：\n", 1)[1])
+        materials = json.loads(args["prompt"].split("Looki 素材：\n", 1)[1].splitlines()[0])
         self.assertNotIn("corrections", materials[0])
         self.assertNotIn("实际地点是教室", args["prompt"])
         self.assertNotIn("冲突时优先采用", args["system_prompt"])
@@ -264,12 +266,12 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.schedule_provider = provider
         await self.plugin.generate_diary(self.day)
         args = self.plugin.context.get_using_provider().text_chat.await_args_list[0].kwargs
-        materials = json.loads(args["prompt"].split("素材：\n", 1)[1])
+        materials = json.loads(args["prompt"].split("Looki 素材：\n", 1)[1].splitlines()[0])
         self.assertEqual(len(materials), 1)
         self.assertEqual(set(materials[0]), {"start", "end", "title", "description", "audio_summary", "keywords"})
         self.assertEqual(materials[0]["title"], "活动")
-        self.assertIn("Bot 的视角", args["system_prompt"])
-        self.assertIn("不要编造未提供的事实", args["system_prompt"])
+        self.assertIn("Bot 视角", args["prompt"])
+        self.assertIn("不得补写没有证据的事实", args["prompt"])
 
     async def test_initial_import_gate_blocks_fetch(self):
         self.plugin.config["looki_api_key"] = "key"
@@ -284,7 +286,7 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await self.plugin.generate_diary(self.day)
         self.plugin.store.upsert_remote.assert_not_called()
-        self.plugin.store.diary_save.assert_not_called()
+        self.plugin.store.diary_save_with_notes.assert_not_called()
 
     async def test_api_reports_no_material_and_import_gate(self):
         for reason in ("no_material", "initial_import_required"):
@@ -294,16 +296,22 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
                     result = await self.plugin.api_diary_generate()
                 self.assertTrue(result.get("error"))
 
-    async def test_memory_extraction_is_uncertain_and_invalid_output_does_not_block(self):
+    async def test_single_call_and_invalid_json_does_not_save(self):
         self.plugin.schedule_provider.fetch.return_value = [{"date": self.day.isoformat(), "looki_id": "one", "title": "喜欢咖啡"}]
         self.plugin.store.life_schedules.return_value[0]["title"] = "喜欢咖啡"
         model = self.plugin.context.get_using_provider()
-        model.text_chat.side_effect = [SimpleNamespace(completion_text="日记"), SimpleNamespace(completion_text=json.dumps([{"content": "喜欢咖啡", "category": "偏好", "confidence": "high", "source_looki_id": "one", "source_day": self.day.isoformat(), "evidence": "喜欢咖啡"}], ensure_ascii=False))]
+
         result = await self.plugin.generate_diary(self.day)
+
         self.assertTrue(result["saved"])
-        self.plugin.store.memory_add.assert_called_once_with("喜欢咖啡", "one", self.day.isoformat(), "喜欢咖啡", "uncertain")
-        model.text_chat.side_effect = [SimpleNamespace(completion_text="日记"), SimpleNamespace(completion_text="not json")]
-        self.assertTrue((await self.plugin.generate_diary(self.day))["saved"])
+        model.text_chat.assert_awaited_once()
+        self.plugin.store.memory_add.assert_not_called()
+        model.text_chat.reset_mock()
+        model.text_chat.return_value = SimpleNamespace(completion_text='```json\n{"diary":\n```')
+        with self.assertRaisesRegex(ValueError, "JSON"):
+            await self.plugin.generate_diary(self.day)
+        model.text_chat.assert_awaited_once()
+        self.plugin.store.diary_save_with_notes.assert_called_once()
 
     async def test_uncertain_memory_recalled_with_evidence_and_future_edit_excluded(self):
         self.plugin.schedule_provider.fetch.return_value = [{"date": self.day.isoformat(), "looki_id": "one", "title": "咖啡"}]

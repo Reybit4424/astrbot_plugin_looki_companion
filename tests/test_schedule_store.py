@@ -1313,8 +1313,9 @@ class SchedulePageTaskTests(unittest.TestCase):
         self.assertNotIn("yourname", metadata)
         self.assertNotIn("RabbitZheng4424", metadata + readme)
         self.assertIn("repo: https://github.com/Reybit4424/astrbot_plugin_looki_companion", metadata)
-        self.assertIn("version: 0.9.2", metadata)
-        self.assertIn('VERSION = "0.9.2"', (root / "main.py").read_text(encoding="utf-8"))
+        self.assertIn("version: 0.9.3", metadata)
+        self.assertIn('VERSION = "0.9.3"', (root / "main.py").read_text(encoding="utf-8"))
+        self.assertIn("version-0.9.3-", readme)
         self.assertNotIn("assets/aniclock", readme)
         import re
         for target in re.findall(r"\[[^]]*\]\(([^)]+)\)", readme):

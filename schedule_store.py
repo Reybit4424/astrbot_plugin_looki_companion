@@ -15,7 +15,8 @@ try:
 except ImportError:  # 测试可能以顶层模块方式导入
     from journal_service import task_key
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 15
+OBSERVER_BINDING_KEY = "observer_binding_v1"
 
 
 def _iso(value: str) -> str:
@@ -247,6 +248,29 @@ class ScheduleStore:
             "source_end TEXT NOT NULL, edited INTEGER NOT NULL DEFAULT 0,"
             "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
         )
+        diary_columns = {r["name"] for r in self.db.execute("PRAGMA table_info(bot_diaries)")}
+        if "owner_umo" not in diary_columns:
+            self.db.execute("ALTER TABLE bot_diaries ADD COLUMN owner_umo TEXT NOT NULL DEFAULT ''")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS observer_turns (
+                id TEXT PRIMARY KEY, source_key TEXT NOT NULL, umo TEXT NOT NULL,
+                conversation_id TEXT NOT NULL, day TEXT NOT NULL,
+                user_text TEXT NOT NULL, bot_text TEXT NOT NULL,
+                happened_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL, UNIQUE(umo, source_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_observer_turns_day ON observer_turns(umo, day, deleted);
+            CREATE TABLE IF NOT EXISTS observer_notes (
+                id TEXT PRIMARY KEY, source_turn_id TEXT NOT NULL, umo TEXT NOT NULL,
+                conversation_id TEXT NOT NULL, day TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('user_stated','bot_observation','shared_experience')),
+                content TEXT NOT NULL, evidence TEXT NOT NULL, dedupe_key TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('active','superseded')),
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                UNIQUE(source_turn_id, dedupe_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_observer_notes_recall ON observer_notes(umo, status, day);
+        """)
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         self.db.commit()
 
@@ -339,6 +363,159 @@ class ScheduleStore:
             )
         return bool(cursor.rowcount)
 
+    def observer_binding(self) -> dict[str, Any]:
+        row = self.db.execute("SELECT value FROM sync_meta WHERE key=?", (OBSERVER_BINDING_KEY,)).fetchone()
+        if row is None:
+            return {}
+        try:
+            value = json.loads(row["value"])
+        except json.JSONDecodeError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def observer_capture(self, turn: dict[str, Any], binding: dict[str, Any]) -> str | None:
+        """绑定首个真实管理员私聊；其他 UMO 不写入任何观察素材。"""
+        umo = str(turn.get("umo") or "")
+        source_key = str(turn.get("source_key") or "")
+        conversation_id = str(turn.get("conversation_id") or "")
+        if not umo or not source_key or not conversation_id:
+            return None
+        day = date.fromisoformat(str(turn["day"])).isoformat()
+        user_text = str(turn.get("user_text") or "").strip()
+        bot_text = str(turn.get("bot_text") or "").strip()
+        if not user_text or not bot_text:
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            current = self.observer_binding()
+            if current and current.get("umo") != umo:
+                return None
+            existing = self.db.execute(
+                "SELECT id FROM observer_turns WHERE umo=? AND source_key=?", (umo, source_key)
+            ).fetchone()
+            if existing:
+                return existing["id"]
+            turn_id = uuid.uuid4().hex
+            self.db.execute(
+                "INSERT INTO observer_turns(id,source_key,umo,conversation_id,day,user_text,bot_text,happened_at,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (turn_id, source_key, umo, conversation_id, day, user_text, bot_text,
+                 str(turn.get("happened_at") or now), now),
+            )
+            metadata = dict(binding)
+            metadata.update({
+                "umo": umo, "conversation_id": conversation_id,
+                "bound_at": current.get("bound_at", now), "updated_at": now,
+            })
+            self.db.execute(
+                "INSERT INTO sync_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (OBSERVER_BINDING_KEY, json.dumps(metadata, ensure_ascii=False)),
+            )
+        return turn_id
+
+    def observer_turns(self, umo: str, day: str, limit: int = 50) -> list[dict[str, Any]]:
+        day = date.fromisoformat(day).isoformat()
+        rows = self.db.execute(
+            "SELECT * FROM observer_turns WHERE umo=? AND day=? AND deleted=0 "
+            "ORDER BY happened_at DESC,rowid DESC LIMIT ?",
+            (umo, day, max(1, min(int(limit), 100))),
+        ).fetchall()
+        return [dict(row) for row in reversed(rows)]
+
+    def observer_save_notes(self, umo: str, notes: list[dict[str, Any]]) -> dict[str, int]:
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            return self._observer_save_notes(umo, notes)
+
+    def _observer_save_notes(self, umo: str, notes: list[dict[str, Any]]) -> dict[str, int]:
+        now = datetime.now(timezone.utc).isoformat()
+        saved = duplicates = invalid = 0
+        for note in notes[:8]:
+            source = self.db.execute(
+                "SELECT * FROM observer_turns WHERE id=? AND umo=? AND deleted=0",
+                (note.get("source_turn_id"), umo),
+            ).fetchone()
+            content = " ".join(str(note.get("content") or "").split())
+            evidence = " ".join(str(note.get("evidence") or "").split())
+            kind = str(note.get("kind") or "")
+            dedupe_key = _title_key(content)
+            if source is None or not content or not evidence or not dedupe_key or kind not in (
+                "user_stated", "bot_observation", "shared_experience"
+            ):
+                invalid += 1
+                continue
+            user_text = " ".join(source["user_text"].split())
+            haystack = user_text + "\n" + " ".join(source["bot_text"].split())
+            if evidence not in haystack or (kind == "user_stated" and evidence not in user_text):
+                invalid += 1
+                continue
+            existing = self.db.execute(
+                "SELECT id FROM observer_notes WHERE umo=? AND dedupe_key=? AND (status='active' OR source_turn_id=?)",
+                (umo, dedupe_key, source['id']),
+            ).fetchone()
+            if existing:
+                duplicates += 1
+                continue
+            note_id = uuid.uuid4().hex
+            self.db.execute(
+                "INSERT INTO observer_notes(id,source_turn_id,umo,conversation_id,day,kind,content,evidence,"
+                "dedupe_key,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'active',?,?)",
+                (note_id, source["id"], umo, source["conversation_id"], source["day"], kind,
+                 content, evidence, dedupe_key, now, now),
+            )
+            saved += 1
+        return {"saved": saved, "duplicates": duplicates, "invalid": invalid}
+
+    def observer_notes(self, umo: str, query: str = "", start_day: str = "", end_day: str = "",
+                       limit: int = 20, include_superseded: bool = False) -> list[dict[str, Any]]:
+        clauses = ["umo=?"]
+        params: list[Any] = [umo]
+        if not include_superseded:
+            clauses.append("status='active'")
+        if start_day:
+            clauses.append("day>=?")
+            params.append(date.fromisoformat(start_day).isoformat())
+        if end_day:
+            clauses.append("day<=?")
+            params.append(date.fromisoformat(end_day).isoformat())
+        if query:
+            keyword = _title_key(query)
+            clauses.append("instr(lower(dedupe_key), lower(?)) > 0")
+            params.append(keyword)
+        params.append(max(1, min(int(limit), 100)))
+        rows = self.db.execute(
+            f"SELECT * FROM observer_notes WHERE {' AND '.join(clauses)} "
+            "ORDER BY (SELECT rowid FROM observer_turns WHERE id=source_turn_id) DESC,rowid DESC LIMIT ?", params,
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def observer_delete_turn(self, turn_id: str) -> int:
+        now = datetime.now(timezone.utc).isoformat()
+        with self.db:
+            self.db.execute("UPDATE observer_turns SET deleted=1 WHERE id=?", (turn_id,))
+            cursor = self.db.execute(
+                "UPDATE observer_notes SET status='superseded',updated_at=? "
+                "WHERE source_turn_id=? AND status='active'", (now, turn_id),
+            )
+        return cursor.rowcount
+
+    def observer_delete_session(self, umo: str, conversation_id: str = "") -> int:
+        """删除会话来源并使派生观察失效，指定会话时保留 UMO 绑定。"""
+        now = datetime.now(timezone.utc).isoformat()
+        scope = "umo=?" + (" AND conversation_id=?" if conversation_id else "")
+        params = (umo, conversation_id) if conversation_id else (umo,)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute(f"UPDATE observer_turns SET deleted=1 WHERE {scope}", params)
+            cursor = self.db.execute(
+                f"UPDATE observer_notes SET status='superseded',updated_at=? WHERE {scope} AND status='active'",
+                (now, *params),
+            )
+            if not conversation_id and self.observer_binding().get("umo") == umo:
+                self.db.execute("DELETE FROM sync_meta WHERE key=?", (OBSERVER_BINDING_KEY,))
+        return cursor.rowcount
+
     def diary_get(self, day: str) -> dict[str, Any] | None:
         day = date.fromisoformat(day).isoformat()
         row = self.db.execute("SELECT * FROM bot_diaries WHERE day=?", (day,)).fetchone()
@@ -348,7 +525,14 @@ class ScheduleStore:
         item["edited"] = bool(item["edited"])
         return item
 
-    def diary_save(self, day: str, content: str, source_start: str, source_end: str, overwrite: bool = False, edited: bool = False) -> bool:
+    def diary_save(self, day: str, content: str, source_start: str, source_end: str, overwrite: bool = False,
+                   edited: bool = False, owner_umo: str | None = None) -> bool:
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            return self._diary_save(day, content, source_start, source_end, overwrite, edited, owner_umo)
+
+    def _diary_save(self, day: str, content: str, source_start: str, source_end: str, overwrite: bool,
+                    edited: bool, owner_umo: str | None) -> bool:
         day = date.fromisoformat(day).isoformat()
         start = date.fromisoformat(source_start).isoformat()
         end = date.fromisoformat(source_end).isoformat()
@@ -358,13 +542,27 @@ class ScheduleStore:
         conflict = ("DO UPDATE SET content=excluded.content, source_start=excluded.source_start, "
                     "source_end=excluded.source_end, edited=excluded.edited, updated_at=excluded.updated_at"
                     if overwrite else "DO NOTHING")
-        with self.db:
-            cursor = self.db.execute(
-                "INSERT INTO bot_diaries(day, content, source_start, source_end, edited, created_at, updated_at) "
-                f"VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(day) {conflict}",
-                (day, content, start, end, int(edited), now, now),
-            )
+        if overwrite and owner_umo is not None:
+            conflict += " WHERE bot_diaries.owner_umo=excluded.owner_umo"
+        cursor = self.db.execute(
+            "INSERT INTO bot_diaries(day, content, source_start, source_end, edited, created_at, updated_at, owner_umo) "
+            f"VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(day) {conflict}",
+            (day, content, start, end, int(edited), now, now, owner_umo if owner_umo is not None else ""),
+        )
         return bool(cursor.rowcount)
+
+    def diary_save_with_notes(self, day: str, content: str, source_start: str, source_end: str,
+                              umo: str, notes: list[dict[str, Any]], overwrite: bool = False) -> dict[str, Any]:
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if umo and self.observer_binding().get("umo") != umo:
+                raise ValueError("观察来源绑定已失效")
+            saved = self._diary_save(day, content, source_start, source_end, overwrite, False, umo)
+            if not saved:
+                return {"saved": False, "observations": 0, "duplicates": 0, "invalid": 0}
+            result = self._observer_save_notes(umo, notes)
+            return {"saved": True, "observations": result["saved"],
+                    "duplicates": result["duplicates"], "invalid": result["invalid"]}
 
     def diary_density(self, year: int, month: int) -> dict[str, int]:
         if not 1 <= int(month) <= 12:
@@ -377,14 +575,17 @@ class ScheduleStore:
         ).fetchall()
         return {row["day"]: row["c"] for row in rows}
 
-    def diary_search(self, start_day: str, end_day: str, query: str) -> list[dict[str, Any]]:
+    def diary_search(self, start_day: str, end_day: str, query: str,
+                     owner_umo: str | None = None) -> list[dict[str, Any]]:
         start = date.fromisoformat(start_day).isoformat()
         end = date.fromisoformat(end_day).isoformat()
         if end < start or not isinstance(query, str) or len(query) > 200:
             raise ValueError("查询日期或参数无效")
         keyword = _title_key(query)
         results = []
-        for row in self.db.execute("SELECT * FROM bot_diaries WHERE day BETWEEN ? AND ? ORDER BY day DESC", (start, end)):
+        scope = "day BETWEEN ? AND ?" + (" AND owner_umo=?" if owner_umo is not None else "")
+        params = (start, end, owner_umo) if owner_umo is not None else (start, end)
+        for row in self.db.execute(f"SELECT * FROM bot_diaries WHERE {scope} ORDER BY day DESC", params):
             if keyword and keyword not in _title_key(row["content"]):
                 continue
             item = dict(row)

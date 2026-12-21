@@ -58,9 +58,17 @@ def event(private=False, sender="user-1", group="group-1"):
     )
 
 
+def guidance_plugin(config, store=None, **kwargs):
+    return SimpleNamespace(
+        config=config, store=store,
+        _capture_observer_request=AsyncMock(), _add_observer_notes=AsyncMock(),
+        **kwargs,
+    )
+
+
 class ImageToolGuidanceTests(unittest.TestCase):
     def test_whitelist_scope_applies_to_admin_in_group(self):
-        plugin = SimpleNamespace(
+        plugin = guidance_plugin(
             config={"clue_scope": "仅对白名单用户/群启用", "whitelist_group_ids": "allowed-group"},
             store=SimpleNamespace(clues=lambda *args: ["private clue"]),
         )
@@ -77,7 +85,7 @@ class ImageToolGuidanceTests(unittest.TestCase):
         self.assertTrue(any("private clue" in part.text for part in req.extra_user_content_parts))
 
     def test_clues_text_states_fact_boundary_and_sync_freshness(self):
-        plugin = SimpleNamespace(
+        plugin = guidance_plugin(
             config={"clue_scope": "仅对管理员私聊开放", "timezone": "Asia/Shanghai"},
             store=SimpleNamespace(
                 clues=lambda *args: ["2026-11-24 09:00-10:00《开会》[Looki 记录]"],
@@ -94,7 +102,7 @@ class ImageToolGuidanceTests(unittest.TestCase):
         self.assertIn("《开会》", text)
 
     def test_clues_text_reports_missing_sync_state(self):
-        plugin = SimpleNamespace(
+        plugin = guidance_plugin(
             config={"clue_scope": "仅对管理员私聊开放"},
             store=SimpleNamespace(clues=lambda *args: ["clue"], meta=lambda: {}),
         )
@@ -105,7 +113,7 @@ class ImageToolGuidanceTests(unittest.TestCase):
         self.assertIn("尚无可用的成功同步记录", text)
 
     def test_admin_private_guidance_injected_and_off_disables(self):
-        plugin = SimpleNamespace(
+        plugin = guidance_plugin(
             config={"clue_scope": "仅对管理员私聊开放"},
             store=SimpleNamespace(clues=lambda *args: []),
         )
@@ -281,7 +289,7 @@ class ImageServiceTests(unittest.TestCase):
         intent = SimpleNamespace(resolve=lambda query, current: {
             "status": "ok", "activity": activity, "from_context": False, "reply": "", "result": None,
         })
-        plugin = SimpleNamespace(
+        plugin = guidance_plugin(
             config={"allow_group_query": False, "timezone": "Asia/Shanghai"},
             image_service=image_service,
             intent=intent,
@@ -308,7 +316,7 @@ class ImageServiceTests(unittest.TestCase):
         intent = SimpleNamespace(resolve=lambda query, current: {
             "status": "ok", "activity": activity, "from_context": False, "reply": "", "result": None,
         })
-        plugin = SimpleNamespace(
+        plugin = guidance_plugin(
             config={"allow_group_query": False, "timezone": "America/New_York"},
             image_service=image_service,
             intent=intent,
@@ -751,7 +759,7 @@ class ImageServiceTests(unittest.TestCase):
             "Switch": {"status": "ok", "activity": {"start_at": "2026-10-24T19:00:00+08:00", "end_at": "2026-10-24T20:00:00+08:00", "title": "Switch"}, "from_context": False, "reply": "", "result": None},
         }
         intent = SimpleNamespace(resolve=lambda query, current: replies[query])
-        plugin = SimpleNamespace(
+        plugin = guidance_plugin(
             config={"allow_group_query": False, "timezone": "Asia/Shanghai"},
             image_service=image_service,
             intent=intent,

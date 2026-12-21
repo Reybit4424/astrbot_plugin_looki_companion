@@ -81,7 +81,7 @@
   },
   "enable_continuous_memory": {
     "type": "bool",
-    "description": "启用 Bot 日记生成时的连续记忆召回和提取。",
+    "description": "保存首个绑定管理员私聊的问答文本，供日记提取观察与后续私聊召回；关闭后停止新素材采集与记忆注入，已存数据保留。",
     "default": true
   },
   "show_looki_journals": {
