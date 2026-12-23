@@ -273,9 +273,10 @@ class DiaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Bot 视角", args["prompt"])
         self.assertIn("不得补写没有证据的事实", args["prompt"])
         self.assertIn("Looki 素材来自用户佩戴的相机记录", args["prompt"])
-        self.assertIn("不要反复声明自己没在场、没跟着或不是亲身经历", args["prompt"])
-        self.assertIn("只有真实私聊问答才能写成你与用户共同经历", args["prompt"])
-        self.assertIn("不得虚构参与 Looki 记录中的现场", args["prompt"])
+        self.assertIn("你与用户的共同经历只根据真实私聊问答书写", args["prompt"])
+        self.assertNotIn("没在场", args["prompt"])
+        self.assertNotIn("没跟着", args["prompt"])
+        self.assertNotIn("亲身经历", args["prompt"])
 
     async def test_initial_import_gate_blocks_fetch(self):
         self.plugin.config["looki_api_key"] = "key"
